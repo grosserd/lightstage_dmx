@@ -1,13 +1,18 @@
 // --selftest: automated checks of library, simulation, DMX I/O, MIDI, show files and rendering
 #include "app.h"
+#include "api.h"
 #include "audio.h"
 #include "json.h"
 #include "xmlzip.h"
 #include "../third_party/stb_image_write.h"
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 
 #include <algorithm>
 #include <set>
@@ -1156,7 +1161,11 @@ int RunSelfTest( App& app, const std::string& dir )
 		a.sin_port   = htons( 5568 );
 		inet_pton( AF_INET, "127.0.0.1", &a.sin_addr );
 		DWORD tmo    = 100;
+#ifdef _WIN32
 		setsockopt( rs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof( tmo ) );
+#else
+		LsSetSockTimeout( rs, SO_RCVTIMEO, tmo );
+#endif
 		const bool bound = bind( rs, (sockaddr*)&a, sizeof( a ) ) == 0;
 		{
 			std::lock_guard< std::mutex > l( s.dmxLock );
@@ -1386,7 +1395,11 @@ int RunSelfTest( App& app, const std::string& dir )
 		inet_pton( AF_INET, "127.0.0.1", &to.sin_addr );
 		bind( cs, (sockaddr*)&me, sizeof( me ) );
 		DWORD tmo1 = 1;
+#ifdef _WIN32
 		setsockopt( cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo1, sizeof( tmo1 ) );
+#else
+		LsSetSockTimeout( cs, SO_RCVTIMEO, tmo1 );
+#endif
 		auto send = [ & ]( const std::vector< uint8_t >& b ) { sendto( cs, (const char*)b.data(), (int)b.size(), 0, (sockaddr*)&to, sizeof( to ) ); };
 		std::vector< OscMsg > inbox;
 		auto recvAll = [ & ] {
@@ -1423,7 +1436,11 @@ int RunSelfTest( App& app, const std::string& dir )
 			a.sin_port   = htons( httpPort );
 			inet_pton( AF_INET, "127.0.0.1", &a.sin_addr );
 			DWORD tmo = 3000;
+#ifdef _WIN32
 			setsockopt( h, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof( tmo ) );
+#else
+			LsSetSockTimeout( h, SO_RCVTIMEO, tmo );
+#endif
 			std::string resp;
 			if( connect( h, (sockaddr*)&a, sizeof( a ) ) == 0 )
 			{
@@ -2082,6 +2099,7 @@ int RunSelfTest( App& app, const std::string& dir )
 			TempoAdvance( c, 0.001, tm + 0.001 );
 			T( fabsf( c.liveBpm - 128 ) < 0.5f && fabs( c.beat - 47.0 / 24.0 ) < 0.06, "MIDI-Clock: %.2f BPM, Beat %.3f (erwartet 1.958)", c.liveBpm, c.beat );
 		}
+#ifdef _WIN32
 		//MIDI clock end to end over the LoopBe port (if installed)
 		{
 			HMIDIOUT h = nullptr;
@@ -2141,6 +2159,7 @@ int RunSelfTest( App& app, const std::string& dir )
 			else
 				Info( "MIDI-Clock über LoopBe: kein LoopBe-Ausgang, übersprungen" );
 		}
+#endif
 		//parameters: OSC + MIDI
 		{
 			const size_t np = Params( s ).size();
@@ -2996,6 +3015,64 @@ int RunSelfTest( App& app, const std::string& dir )
 					TlThin( line, 0.005f, false, keep );
 					T( keep.size() == 2, "Ausdünnen: Gerade aus 100 Punkten -> %d Keys", (int)keep.size() );
 				}
+				//2.4 audio analyzer: 4 s, 1 s quiet, then 6 kicks (60 Hz, 0.5 s apart) + a hi-hat under the last 1 s
+				{
+					AudioData ad;
+					ad.rate = 48000;
+					ad.ch   = 2;
+					const int n = ad.rate * 4;
+					ad.pcm.assign( (size_t)n * 2, 0 );
+					unsigned rnd = 1;
+					for( int i = 0; i < n; ++i )
+					{
+						const double t = (double)i / ad.rate;
+						double v       = 0.02 * sin( 2 * 3.14159265 * 440 * t );//quiet tone
+						if( t >= 1.0 && t < 4.0 )
+						{
+							const double ph = fmod( t - 1.0, 0.5 );
+							v += 0.8 * exp( -ph * 14 ) * sin( 2 * 3.14159265 * 60 * ph );
+						}
+						if( t >= 3.0 ) { rnd = rnd * 1103515245u + 12345u; v += 0.15 * ( ( rnd >> 16 & 0x7fff ) / 16384.0 - 1 ); }
+						ad.pcm[ (size_t)i * 2 ] = ad.pcm[ (size_t)i * 2 + 1 ] = (int16_t)( Clamp( v, -1.0, 1.0 ) * 30000 );
+					}
+					AudioFrames fr;
+					AudioAnalyzeFrames( ad, 0, 4, 100, fr );
+					AudioShape sh;
+					sh.measure = AudioMeasure::Hits;
+					sh.band    = AbBass;
+					std::vector< float > c;
+					const int hits = AudioShapeCurve( fr, sh, c );
+					sh.measure = AudioMeasure::Level;
+					sh.band    = AbFull;
+					sh.gate    = 0;
+					AudioShapeCurve( fr, sh, c );
+					float quiet = 0, loud = 0;
+					for( int i = 20; i < 90; ++i ) quiet = std::max( quiet, c[ i ] );
+					for( int i = 100; i < 400 && i < (int)c.size(); ++i ) loud = std::max( loud, c[ i ] );
+					sh.band = AbHigh;
+					AudioShapeCurve( fr, sh, c );
+					float hiA = 0, hiB = 0;
+					for( int i = 150; i < 290; ++i ) hiA = std::max( hiA, c[ i ] );
+					for( int i = 310; i < 395; ++i ) hiB = std::max( hiB, c[ i ] );
+					T( fr.Size() == 400 && hits == 6 && quiet < 0.2f && loud > 0.7f && hiA < 0.4f && hiB > 0.8f,
+					   "Audio-Analyse: %d Frames, %d Schläge (6), Pegel leise %.2f / laut %.2f, Höhen ohne / mit Hi-Hat %.2f / %.2f", (int)fr.Size(), hits, quiet, loud, hiA, hiB );
+					//into a lane: keys before / after the range stay, inside it follows the curve (replace and multiply)
+					TlLane L;
+					L.attr = Attr::Dimmer;
+					TlSetKey( L, 0, 0.5f, nullptr, TlInterp::Linear );
+					TlSetKey( L, 10, 0.5f, nullptr, TlInterp::Linear );
+					std::vector< std::pair< double, V3 > > pts;
+					for( int i = 0; i <= 100; ++i ) pts.push_back( { 2 + i * 0.01, V3( i % 50 < 25 ? 1.0f : 0.0f, 0, 0 ) } );
+					const int k = TlWriteCurve( L, pts, 0, 0.01f );
+					const float v1 = TlEval( L, 1.0 ), v2 = TlEval( L, 2.1 ), v3 = TlEval( L, 2.3 ), v4 = TlEval( L, 6.0 );
+					TlLane M;
+					M.attr = Attr::Dimmer;
+					TlSetKey( M, 0, 0.4f, nullptr, TlInterp::Linear );
+					TlWriteCurve( M, pts, 1, 0.01f );
+					const float m1 = TlEval( M, 2.1 ), m2 = TlEval( M, 2.3 );
+					T( k > 4 && k < 20 && fabsf( v1 - 0.5f ) < 0.01f && v2 > 0.99f && v3 < 0.01f && fabsf( v4 - 0.5f ) < 0.01f && fabsf( m1 - 0.4f ) < 0.01f && m2 < 0.01f,
+					   "Analyse -> Keys: %d Keys, davor %.2f, im Bereich %.2f / %.2f, danach %.2f; multipliziert %.2f / %.2f", k, v1, v2, v3, v4, m1, m2 );
+				}
 				//LTC: decode a generated signal (25 and 30 fps, quiet), timeline follows LTC
 				{
 					std::vector< float > sig;
@@ -3775,6 +3852,414 @@ int RunSelfTest( App& app, const std::string& dir )
 		app.NewShow();
 		T( app.UndoCount() == 0 && app.RedoCount() == 0, "Neue Show: Undo-Liste leer" );
 	}
+	//---- 2.3: AI / remote control API (api.cpp, websrv.cpp)
+	{
+		app.BuildDemo();
+		Run( app, 0.2f );
+		app.UndoReset();
+		const Json list = ApiCommandList();
+		bool hasGet = false;
+		for( auto& c : list[ "commands" ].a ) hasGet |= c[ "name" ].Str() == "show.get" && c[ "params" ][ "type" ].Str() == "object";
+		T( hasGet && list[ "commands" ].Size() >= 6, "API: %d Befehle mit Schema", (int)list[ "commands" ].Size() );
+		Json r = ApiCall( app, "show.get", Json(), "selftest" );
+		T( r[ "ok" ].B() && r[ "result" ][ "fixtures" ].Size() == s.fixtures.size() && r[ "result" ][ "snapshots" ].Size() == s.snapshots.size(), "API show.get: %d Lampen, %d Snapshots", (int)r[ "result" ][ "fixtures" ].Size(), (int)r[ "result" ][ "snapshots" ].Size() );
+		Json parts = Json::Obj();
+		parts.Set( "parts", Json::Arr() ).Push( "groups" );
+		r = ApiCall( app, "show.get", parts, "selftest" );
+		T( r[ "ok" ].B() && !r[ "result" ].Find( "fixtures" ) && r[ "result" ].Find( "groups" ), "API show.get parts: nur angefragte Teile" );
+		Json fa = Json::Obj();
+		fa.Set( "id", s.fixtures.front().id );
+		r = ApiCall( app, "fixture.get", fa, "selftest" );
+		T( r[ "ok" ].B() && r[ "result" ][ "attributes" ].Find( "dimmer" ), "API fixture.get: Attribute von %s", s.fixtures.front().name.c_str() );
+		fa.Set( "id", 99999 );
+		r = ApiCall( app, "fixture.get", fa, "selftest" );
+		const std::string e1 = r[ "error" ][ "code" ].Str();
+		fa.Set( "id", "eins" );
+		r = ApiCall( app, "fixture.get", fa, "selftest" );
+		const std::string e2 = r[ "error" ][ "code" ].Str();
+		r = ApiCall( app, "file.delete", Json(), "selftest" );
+		const std::string e3 = r[ "error" ][ "code" ].Str();
+		T( e1 == "not_found" && e2 == "bad_args" && e3 == "unknown_command", "API Fehler: %s / %s / %s", e1.c_str(), e2.c_str(), e3.c_str() );
+		Json q = Json::Obj();
+		q.Set( "query", "martin aura" );
+		r = ApiCall( app, "library.search", q, "selftest" );
+		const std::string firstId = r[ "result" ][ "results" ][ 0 ][ "defId" ].Str();
+		T( r[ "ok" ].B() && r[ "result" ][ "total" ].I() >= 1 && app.lib.Find( firstId ), "API library.search \"martin aura\": %d Treffer, erster %s", r[ "result" ][ "total" ].I(), firstId.c_str() );
+		Json g = Json::Obj();
+		g.Set( "defId", "ofl/martin/mac-aura" );
+		r = ApiCall( app, "library.get", g, "selftest" );
+		T( r[ "ok" ].B() && r[ "result" ][ "modes" ].Size() >= 2 && r[ "result" ][ "modes" ][ 0 ][ "channelList" ].Size() > 0, "API library.get: %d Modes mit Kanalliste", (int)r[ "result" ][ "modes" ].Size() );
+		//undo over the API: a UI change, then "undo" from the AI
+		const float haze0 = s.stage.haze;
+		s.stage.haze      = haze0 > 0.5f ? 0.1f : 0.9f;
+		app.UndoMarkUser();
+		r = ApiCall( app, "undo", Json(), "selftest" );
+		T( r[ "ok" ].B() && r[ "result" ][ "undone" ].B() && s.stage.haze == haze0, "API undo: Haze wieder %.2f", s.stage.haze );
+		//read-only commands make no undo step
+		const size_t nUndo = app.UndoCount();
+		ApiCall( app, "show.get", Json(), "selftest" );
+		T( app.UndoCount() == nUndo, "API: Lesebefehle erzeugen keinen Undo-Schritt" );
+		//batch: stops at the first error, says how far it got
+		Json calls = Json::Arr();
+		Json c1    = Json::Obj();
+		c1.Set( "cmd", "show.get" );
+		calls.Push( c1 );
+		Json c2 = Json::Obj();
+		c2.Set( "cmd", "fixture.get" );
+		c2.Set( "args", Json::Obj() );
+		calls.Push( c2 );
+		r = ApiBatch( app, calls, "test", "selftest" );
+		T( !r[ "ok" ].B() && r[ "done" ].I() == 1 && r[ "error" ][ "code" ].Str() == "bad_args", "API batch: bricht beim Fehler ab (%d von 2 erledigt)", r[ "done" ].I() );
+		//---- patch + stage commands, undo steps with names (2.3 steps 3 + 4)
+		{
+			app.NewShow();
+			s.trusses.clear();//the new show brings one truss; the test builds its own
+			app.UndoReset();
+			auto call = [ & ]( const char* cmd, const std::string& argsJson ) {
+				Json a;
+				ParseJson( argsJson, a );
+				return ApiCall( app, cmd, a, "selftest" );
+			};
+			const std::string kKi = L( "KI: " );
+			Json r = call( "truss.add", "{\"a\":[-5,6,0],\"b\":[5,6,0]}" );
+			T( r[ "ok" ].B() && s.trusses.size() == 1 && r[ "result" ][ "index" ].I() == 0 && app.UndoCount() == 1 && app.UndoLabel().rfind( kKi, 0 ) == 0,
+			   "API truss.add: Traverse 0, Undo-Schritt \"%s\"", app.UndoLabel().c_str() );
+			const FixtureDef* mh  = app.lib.Find( "ofl/martin/mac-aura" );
+			const FixtureDef* par = nullptr;
+			for( auto& d : app.lib.defs )
+				if( !par && d->id.rfind( "generic/", 0 ) == 0 && d->kind == Kind::Par && !d->modes.empty() ) par = d.get();
+			T( mh && par, "API-Test: Profile gefunden (%s, %s)", mh ? mh->id.c_str() : "-", par ? par->id.c_str() : "-" );
+			if( mh && par )
+			{
+				const int fpM = mh->modes[ 0 ].Footprint(), fpP = par->modes[ 0 ].Footprint();
+				r = call( "patch.add", "{\"defId\":\"" + mh->id + "\",\"count\":4,\"name\":\"Spot #\",\"placement\":{\"type\":\"truss\",\"truss\":0}}" );
+				bool onTruss = r[ "ok" ].B() && r[ "result" ][ "ids" ].Size() == 4;
+				for( size_t i = 0; onTruss && i < 4; ++i )
+				{
+					const Json& f = r[ "result" ][ "fixtures" ][ i ];
+					onTruss       = f[ "mount" ].Str() == "truss 0" && f[ "address" ].I() == 1 + (int)i * fpM && f[ "name" ].Str() == "Spot " + std::to_string( i + 1 ) && f[ "pos" ][ 1 ].Num() < 6;
+				}
+				T( onTruss && s.fixtures.size() == 4 && app.UndoCount() == 2 && app.UndoLabel().find( "4" ) != std::string::npos,
+				   "API patch.add: 4 Moving Heads an Traverse 0, Adressen 1/%d/%d/%d, Namen Spot 1..4 (\"%s\")", 1 + fpM, 1 + 2 * fpM, 1 + 3 * fpM, app.UndoLabel().c_str() );
+				r = call( "patch.add", "{\"defId\":\"" + par->id + "\",\"count\":3,\"address\":100,\"placement\":{\"type\":\"front\"}}" );
+				const Json& pf = r[ "result" ][ "fixtures" ];
+				T( r[ "ok" ].B() && pf[ 0 ][ "address" ].I() == 100 && pf[ 2 ][ "address" ].I() == 100 + 2 * fpP && pf[ 0 ][ "mount" ].Str() == "free",
+				   "API patch.add: 3 PARs ab Adresse 100 vorne auf der Bühne" );
+				const int parId = pf[ 0 ][ "id" ].I();
+				r = call( "patch.add", "{\"defId\":\"" + par->id + "\",\"address\":1}" );
+				T( r[ "error" ][ "code" ].Str() == "address_conflict" && s.fixtures.size() == 7 && app.UndoCount() == 3, "API patch.add: belegte Adresse abgelehnt (%s), kein Undo-Schritt", r[ "error" ][ "message" ].Str().c_str() );
+				//address change: refused on overlap, DMX value moves with the fixture
+				r = call( "patch.update", "{\"id\":" + std::to_string( parId ) + ",\"address\":2}" );
+				const std::string eUp = r[ "error" ][ "code" ].Str();
+				FixtureInst* pf0 = s.FindFixture( parId );
+				T( eUp == "address_conflict" && pf0 && pf0->address == 100, "API patch.update: Überschneidung abgelehnt, Adresse bleibt 100" );
+				if( pf0 )
+				{
+					s.SetAttr( *pf0, Attr::Dimmer, 0.8f );
+					std::vector< int > sl;
+					s.AttrSlots( *pf0, Attr::Dimmer, -1, sl );
+					const uint8_t v0 = sl.empty() ? 0 : s.GetBase( *pf0, sl[ 0 ] );
+					r = call( "patch.update", "{\"id\":" + std::to_string( parId ) + ",\"address\":300,\"name\":\"PAR links\"}" );
+					pf0 = s.FindFixture( parId );
+					const uint8_t v1 = sl.empty() ? 0 : s.GetBase( *pf0, sl[ 0 ] );
+					T( r[ "ok" ].B() && pf0->address == 300 && pf0->name == "PAR links" && v0 > 150 && v1 == v0, "API patch.update: Adresse 300, Name, Dimmer-Wert wandert mit (%d -> %d)", v0, v1 );
+				}
+				//readdress into a new universe
+				std::vector< int > parIds;
+				for( auto& f : s.fixtures )
+					if( f.def == par ) parIds.push_back( f.id );
+				Json ra = Json::Obj();
+				Json il = Json::Arr();
+				for( int id : parIds ) il.Push( id );
+				ra.Set( "ids", il );
+				ra.Set( "universe", 2 );
+				r = ApiCall( app, "patch.readdress", ra, "selftest" );
+				bool seq = r[ "ok" ].B() && s.UniIndex( 2 ) >= 0;
+				for( size_t i = 0; seq && i < parIds.size(); ++i ) seq = s.FindFixture( parIds[ i ] )->universe == 2 && s.FindFixture( parIds[ i ] )->address == 1 + (int)i * fpP;
+				T( seq, "API patch.readdress: %d PARs nach Universe 2 ab 1", (int)parIds.size() );
+				//mount: one mover free, then automatic mounting brings it back
+				const int mh0 = s.fixtures.front().id;
+				r = call( "patch.update", "{\"id\":" + std::to_string( mh0 ) + ",\"mount\":\"free\"}" );
+				const bool freed = r[ "ok" ].B() && s.FindFixture( mh0 )->mount == MountType::Free;
+				r = call( "mount.auto", "{}" );
+				T( freed && r[ "result" ][ "attached" ].I() == 1 && s.FindFixture( mh0 )->mount == MountType::Truss, "API mount: frei gemacht, mount.auto hängt sie wieder an" );
+				//stand + fixture on it
+				r = call( "stand.add", "{\"pos\":[7,0,2],\"height\":3}" );
+				const int st = r[ "result" ][ "index" ].I();
+				T( r[ "ok" ].B() && s.stands.size() == 1 && fabsf( s.stands[ 0 ].height - 3 ) < 0.01f, "API stand.add: Stativ %d, 3 m", st );
+				r = call( "patch.add", "{\"defId\":\"" + par->id + "\",\"placement\":{\"type\":\"stand\",\"stand\":" + std::to_string( st ) + "}}" );
+				T( r[ "ok" ].B() && r[ "result" ][ "fixtures" ][ 0 ][ "mount" ].Str() == "stand " + std::to_string( st ), "API patch.add: PAR auf dem Stativ" );
+				//stage limits
+				r = call( "stage.set", "{\"width\":16,\"haze\":0.6}" );
+				const bool stOk = r[ "ok" ].B() && s.stage.width == 16 && fabsf( s.stage.haze - 0.6f ) < 0.001f;
+				r = call( "stage.set", "{\"width\":500}" );
+				T( stOk && r[ "error" ][ "code" ].Str() == "bad_args" && s.stage.width == 16, "API stage.set: Breite 16 m, 500 m abgelehnt" );
+				//remove + undo by name
+				const size_t nf = s.fixtures.size();
+				r = call( "patch.remove", "{\"id\":" + std::to_string( parId ) + "}" );
+				const std::string remLabel = app.UndoLabel();
+				T( r[ "ok" ].B() && s.fixtures.size() == nf - 1 && !s.FindFixture( parId ) && remLabel.rfind( kKi, 0 ) == 0 && remLabel.find( "1" ) != std::string::npos, "API patch.remove: Schritt \"%s\"", remLabel.c_str() );
+				r = call( "undo", "{}" );
+				T( r[ "ok" ].B() && s.FindFixture( parId ) && app.RedoLabel() == remLabel, "API undo: Lampe wieder da, Wiederherstellen heißt \"%s\"", app.RedoLabel().c_str() );
+				app.Redo();
+				T( !s.FindFixture( parId ) && app.UndoLabel() == remLabel, "Redo: Bezeichnung bleibt erhalten" );
+				//a batch = one step with the caller's name
+				const size_t u0 = app.UndoCount();
+				Json b;
+				ParseJson( "[{\"cmd\":\"truss.add\",\"args\":{\"a\":[-5,4,-3],\"b\":[5,4,-3]}},{\"cmd\":\"patch.add\",\"args\":{\"defId\":\"" + par->id + "\",\"count\":2,\"placement\":{\"type\":\"truss\",\"truss\":1}}}]", b );
+				r = ApiBatch( app, b, "Rig hinten", "selftest" );
+				T( r[ "ok" ].B() && app.UndoCount() == u0 + 1 && app.UndoLabel() == kKi + "Rig hinten" && s.trusses.size() == 2, "API batch: ein Undo-Schritt \"%s\"", app.UndoLabel().c_str() );
+				//truss.remove: fixtures stay, become free
+				const int onT1 = s.MountedCount( MountType::Truss, 1 );
+				r = call( "truss.remove", "{\"index\":1}" );
+				T( r[ "ok" ].B() && r[ "result" ][ "fixturesFreed" ].I() == onT1 && onT1 == 2 && s.trusses.size() == 1, "API truss.remove: %d Lampen bleiben frei stehen", onT1 );
+				//a UI change after an API step gets no AI name
+				s.stage.haze = 0.1f;
+				app.UndoMarkUser();
+				app.UndoTick( true );
+				T( app.UndoLabel().empty(), "Undo: Änderung in der Oberfläche hat keine KI-Bezeichnung" );
+				//undo everything: back to the empty show
+				for( int i = 0; i < 40 && app.CanUndo(); ++i ) app.Undo();
+				T( s.fixtures.empty() && s.trusses.empty() && s.stands.empty(), "API: alles rückgängig bis zur leeren Show" );
+			}
+			app.NewShow();
+		}
+		//---- programmer, groups, palettes, snapshots, cues, master (2.3 step 5)
+		{
+			app.NewShow();
+			app.UndoReset();
+			auto call = [ & ]( const char* cmd, const std::string& argsJson ) {
+				Json a;
+				ParseJson( argsJson, a );
+				return ApiCall( app, cmd, a, "selftest" );
+			};
+			const FixtureDef* mh  = app.lib.Find( "ofl/martin/mac-aura" );
+			const FixtureDef* par = app.lib.Find( "generic/generic/led-par-rgbw" );
+			T( mh && par, "API-Test 2: Profile vorhanden" );
+			if( mh && par )
+			{
+				app.apiLive = false;
+				Json r      = call( "patch.add", "{\"defId\":\"" + par->id + "\",\"count\":2,\"name\":\"PAR #\"}" );
+				const int p1 = r[ "result" ][ "ids" ][ 0 ].I(), p2 = r[ "result" ][ "ids" ][ 1 ].I();
+				r            = call( "patch.add", "{\"defId\":\"" + mh->id + "\",\"count\":2,\"name\":\"Aura #\",\"placement\":{\"type\":\"truss\",\"truss\":0}}" );
+				const int m1 = r[ "result" ][ "ids" ][ 0 ].I(), m2 = r[ "result" ][ "ids" ][ 1 ].I();
+				const std::string pars = "[" + std::to_string( p1 ) + "," + std::to_string( p2 ) + "]", movers = "[" + std::to_string( m1 ) + "," + std::to_string( m2 ) + "]";
+				//programmer without output: allowed, values arrive
+				r = call( "programmer.set", "{\"ids\":" + pars + ",\"dimmer\":1,\"color\":\"#ff0000\"}" );
+				FixtureInst* fp = s.FindFixture( p1 );
+				T( r[ "ok" ].B() && r[ "result" ][ "changed" ].I() == 2 && fp && s.GetAttrBase( *fp, Attr::Dimmer ) > 0.99f && s.GetAttrBase( *fp, Attr::Red ) > 0.9f && s.GetAttrBase( *fp, Attr::Blue ) < 0.05f,
+				   "API programmer.set: 2 PARs rot, Dimmer voll (ohne DMX-Ausgabe erlaubt)" );
+				r = call( "programmer.set", "{\"ids\":" + pars + ",\"attrs\":{\"wackelkontakt\":0.5}}" );
+				const std::string eAttr = r[ "error" ][ "code" ].Str();
+				r = call( "programmer.set", "{\"ids\":" + pars + ",\"pan_deg\":30}" );
+				T( eAttr == "no_such_attr" && r[ "ok" ].B() && r[ "result" ][ "changed" ].I() == 0 && r[ "result" ][ "skipped" ].Size() == 2, "API programmer.set: unbekanntes Attribut abgelehnt, PARs ohne Pan in 'skipped'" );
+				//with DMX output running the programmer is live
+				s.output.artnet = true;
+				r               = call( "programmer.set", "{\"ids\":" + pars + ",\"dimmer\":0.5}" );
+				const std::string eLive = r[ "error" ][ "code" ].Str();
+				app.apiLive             = true;
+				r                       = call( "programmer.set", "{\"ids\":" + pars + ",\"dimmer\":1}" );
+				T( eLive == "live_disabled" && r[ "ok" ].B(), "API: mit laufender DMX-Ausgabe braucht der Programmer \"KI darf live schalten\"" );
+				s.output.artnet = false;
+				app.apiLive     = false;
+				//group: set-up is an undo step, the fader is live
+				const size_t u0 = app.UndoCount();
+				r               = call( "group.add", "{\"name\":\"PARs\",\"ids\":" + pars + "}" );
+				const int gi    = r[ "result" ][ "index" ].I();
+				T( r[ "ok" ].B() && s.groups.size() == 1 && app.UndoCount() == u0 + 1 && app.UndoLabel().find( "PARs" ) != std::string::npos, "API group.add: Gruppe angelegt (\"%s\")", app.UndoLabel().c_str() );
+				r = call( "group.set", "{\"index\":" + std::to_string( gi ) + ",\"value\":0.25}" );
+				const std::string eG = r[ "error" ][ "code" ].Str();
+				app.apiLive          = true;
+				r                    = call( "group.set", "{\"index\":" + std::to_string( gi ) + ",\"value\":0.25}" );
+				fp                   = s.FindFixture( p1 );
+				T( eG == "live_disabled" && r[ "ok" ].B() && fabsf( s.GetAttrBase( *fp, Attr::Dimmer ) - 0.25f ) < 0.01f && app.UndoCount() == u0 + 1, "API group.set: nur mit Live-Erlaubnis, Dimmer 25 %%, kein Undo-Schritt" );
+				//palettes: colour from the API, position from aimed movers
+				r                = call( "palette.add", "{\"name\":\"Blau\",\"color\":\"#0000ff\"}" );
+				const int palBlue = r[ "result" ][ "uid" ].I();
+				r                = call( "palette.apply", "{\"uid\":" + std::to_string( palBlue ) + ",\"ids\":" + pars + "}" );
+				fp               = s.FindFixture( p1 );
+				T( r[ "ok" ].B() && r[ "result" ][ "applied" ].I() == 2 && s.GetAttrBase( *fp, Attr::Blue ) > 0.9f && s.GetAttrBase( *fp, Attr::Red ) < 0.05f, "API palette.add/apply: PARs blau" );
+				r = call( "fixture.aim", "{\"ids\":" + movers + ",\"target\":[0,0,3]}" );
+				const int aimed = r[ "result" ][ "aimed" ].I();
+				r               = call( "palette.add", "{\"name\":\"Mitte vorne\",\"kind\":\"position\",\"ids\":" + movers + "}" );
+				T( aimed == 2 && r[ "ok" ].B() && r[ "result" ][ "fixtures" ].Size() == 2, "API fixture.aim + Positionspalette (%d Moving Heads)", aimed );
+				//snapshots + palette link
+				r                = call( "snapshot.record", "{\"name\":\"Blau\",\"ids\":" + pars + ",\"fade\":2}" );
+				const int snBlue = r[ "result" ][ "uid" ].I();
+				const int si     = s.FindSnapUid( (uint32_t)snBlue );
+				T( r[ "ok" ].B() && si >= 0 && s.snapshots[ si ].fix.size() == 2 && fabsf( s.snapshots[ si ].fade - 2 ) < 0.01f, "API snapshot.record: \"Blau\" mit 2 Lampen, Fade 2 s" );
+				r = call( "palette.update", "{\"uid\":" + std::to_string( palBlue ) + ",\"color\":[0,1,0]}" );
+				T( r[ "ok" ].B() && r[ "result" ][ "snapshotsChanged" ].I() == 1, "API palette.update: Snapshot folgt der Palette (%d)", r[ "result" ][ "snapshotsChanged" ].I() );
+				call( "programmer.set", "{\"ids\":" + pars + ",\"color\":\"#ffffff\"}" );
+				r                = call( "snapshot.record", "{\"name\":\"Weiss\",\"ids\":" + pars + "}" );
+				const int snWhite = r[ "result" ][ "uid" ].I();
+				//live: recall / release
+				app.apiLive = false;
+				r           = call( "snapshot.recall", "{\"uid\":" + std::to_string( snBlue ) + "}" );
+				const std::string eS = r[ "error" ][ "code" ].Str();
+				app.apiLive          = true;
+				r                    = call( "snapshot.recall", "{\"uid\":" + std::to_string( snBlue ) + "}" );
+				const bool on        = r[ "ok" ].B() && s.snapshots[ s.FindSnapUid( (uint32_t)snBlue ) ].active;
+				r                    = call( "snapshot.release", "{}" );
+				T( eS == "live_disabled" && on && s.ActiveSnapshots() == 0, "API snapshot.recall/release: gesperrt ohne Erlaubnis, sonst an und wieder aus" );
+				//cue list
+				call( "cue.add", "{\"snapshot\":" + std::to_string( snBlue ) + "}" );
+				r = call( "cue.add", "{\"snapshot\":" + std::to_string( snWhite ) + ",\"name\":\"Hell\",\"trigger\":\"follow\",\"wait\":1.5}" );
+				const bool cAdd = r[ "ok" ].B() && s.cues.size() == 2 && s.cues[ 1 ].trigger == 1 && fabsf( s.cues[ 1 ].wait - 1.5f ) < 0.01f && s.cues[ 0 ].name == "Blau";
+				r               = call( "cue.move", "{\"index\":1,\"to\":0}" );
+				T( cAdd && r[ "ok" ].B() && s.cues[ 0 ].name == "Hell", "API cue.add/move: 2 Cues, Folge-Cue mit 1.5 s, verschoben" );
+				r = call( "cue.go", "{}" );
+				const bool go0 = r[ "ok" ].B() && r[ "result" ][ "currentCue" ].I() == 0 && s.snapshots[ s.FindSnapUid( (uint32_t)snWhite ) ].active;
+				r              = call( "cue.stop", "{}" );
+				T( go0 && s.ActiveSnapshots() == 0, "API cue.go/stop: Cue 0 läuft, Stop gibt frei" );
+				r = call( "snapshot.remove", "{\"uid\":" + std::to_string( snWhite ) + "}" );
+				T( r[ "ok" ].B() && r[ "result" ][ "cuesWithoutSnapshot" ].I() == 1 && s.FindSnapUid( (uint32_t)snWhite ) < 0, "API snapshot.remove: 1 Cue nur noch Freigabe" );
+				//master + blackout
+				call( "master.set", "{\"value\":0.8}" );
+				r = call( "blackout", "{\"on\":true}" );
+				const bool bo = r[ "ok" ].B() && s.master == 0;
+				r             = call( "blackout", "{\"on\":false}" );
+				T( bo && fabsf( s.master - 0.8f ) < 0.001f, "API blackout: aus 80 %% auf 0 und zurück auf 80 %%" );
+				app.apiLive = false;
+				r           = call( "blackout", "{\"on\":true}" );
+				T( r[ "error" ][ "code" ].Str() == "live_disabled" && s.master > 0.5f, "API blackout ohne Live-Erlaubnis abgelehnt" );
+				const Json list = ApiCommandList();
+				int nLive = 0, nOut = 0;
+				for( auto& c : list[ "commands" ].a ) { nLive += c[ "live" ].B(); nOut += c[ "liveIfOutput" ].B(); }
+				T( list[ "commands" ].Size() >= 45 && nLive == 8 && nOut == 4, "API: %d Befehle, %d live, %d live bei DMX-Ausgabe", (int)list[ "commands" ].Size(), nLive, nOut );
+			}
+			s.master = 1;
+			app.NewShow();
+		}
+		//---- saving (backup, no foreign files) + 3D view picture (2.3 steps 6 / 7)
+		{
+			app.BuildDemo();
+			Run( app, 0.3f );
+			auto call = [ & ]( const char* cmd, const std::string& argsJson ) {
+				Json a;
+				ParseJson( argsJson, a );
+				return ApiCall( app, cmd, a, "selftest" );
+			};
+			const std::string sdir = dir + "\\selftest_api_shows";
+			CreateDirectoryW( Widen( sdir ).c_str(), nullptr );
+			const std::string other = sdir + "\\Fremd.lightstage";
+			WriteText( other, "{}" );
+			app.show.path = sdir + "\\Start.lightstage";
+			app.apiSave   = true;
+			Json r        = call( "show.save_as", "{\"name\":\"Clubnacht\"}" );
+			const std::string f1 = sdir + "\\Clubnacht.lightstage";
+			T( r[ "ok" ].B() && app.show.path == f1 && GetFileAttributesW( Widen( f1 ).c_str() ) != INVALID_FILE_ATTRIBUTES && r[ "result" ][ "backup" ].Str().empty(),
+			   "API show.save_as: neue Datei im Ordner der Show, keine Sicherung nötig" );
+			r = call( "show.save", "{}" );
+			const std::string bk = r[ "result" ][ "backup" ].Str();
+			T( r[ "ok" ].B() && bk.find( "_ki_backup" ) != std::string::npos && GetFileAttributesW( Widen( bk ).c_str() ) != INVALID_FILE_ATTRIBUTES, "API show.save: alte Datei vorher gesichert (%s)", FileName( bk ).c_str() );
+			r = call( "show.backups", "{}" );
+			T( r[ "ok" ].B() && r[ "result" ][ "backups" ].Size() == 1, "API show.backups: %d Sicherung", (int)r[ "result" ][ "backups" ].Size() );
+			r                     = call( "show.save_as", "{\"name\":\"Fremd\"}" );
+			std::string fremdText;
+			ReadText( other, fremdText );
+			T( r[ "error" ][ "code" ].Str() == "file_exists" && fremdText == "{}" && r[ "error" ][ "message" ].Str().find( "Fremd 2" ) != std::string::npos, "API show.save_as: fremde Datei wird nie überschrieben (%s)", r[ "error" ][ "message" ].Str().c_str() );
+			const std::string e1 = call( "show.save_as", "{\"name\":\"..\\\\..\\\\boese\"}" )[ "error" ][ "code" ].Str();
+			const std::string e2 = call( "show.save_as", "{\"name\":\"C:\\\\Windows\\\\x\"}" )[ "error" ][ "code" ].Str();
+			const std::string e3 = call( "show.save_as", "{\"name\":\"a/b\"}" )[ "error" ][ "code" ].Str();
+			T( e1 == "bad_args" && e2 == "bad_args" && e3 == "bad_args", "API show.save_as: Pfade im Namen abgelehnt (%s / %s / %s)", e1.c_str(), e2.c_str(), e3.c_str() );
+			app.apiSave = false;
+			r           = call( "show.save", "{}" );
+			T( r[ "error" ][ "code" ].Str() == "save_disabled", "API show.save: \"KI darf speichern\" aus = abgelehnt" );
+			app.apiSave   = true;
+			app.show.path = "";
+			r             = call( "show.save", "{}" );
+			T( r[ "error" ][ "code" ].Str() == "needs_name", "API show.save: unbenannte Show braucht show.save_as" );
+			//clean up
+			for( auto& f : ListFiles( sdir + "\\_ki_backup", ".lightstage", false ) ) DeleteFileW( Widen( f ).c_str() );
+			RemoveDirectoryW( Widen( sdir + "\\_ki_backup" ).c_str() );
+			for( auto& f : ListFiles( sdir, ".lightstage", false ) ) DeleteFileW( Widen( f ).c_str() );
+			RemoveDirectoryW( Widen( sdir ).c_str() );
+			//view
+			const int fid = s.fixtures.front().id;
+			r             = call( "view.focus", "{\"ids\":[" + std::to_string( fid ) + "],\"yaw\":10,\"pitch\":15}" );
+			const V3 fp   = s.FindFixture( fid )->pos;
+			T( r[ "ok" ].B() && Len( app.cam.target - fp ) < 0.01f && fabsf( app.cam.yaw - 10 ) < 0.01f, "API view.focus: Kamera auf %s", s.fixtures.front().name.c_str() );
+			call( "view.focus", "{\"target\":[0,3,0],\"yaw\":0,\"pitch\":12,\"dist\":18}" );
+			r = call( "view.screenshot", "{\"width\":480}" );
+			const std::string img = r[ "result" ][ "image" ].Str();
+			T( r[ "ok" ].B() && r[ "result" ][ "width" ].I() == 480 && r[ "result" ][ "height" ].I() == 270 && r[ "result" ][ "mimeType" ].Str() == "image/jpeg" && img.rfind( "/9j/", 0 ) == 0 && img.size() > 4000,
+			   "API view.screenshot: JPEG 480x270, %d KB (Base64)", (int)( img.size() / 1024 ) );
+			const Json list = ApiCommandList();
+			T( list[ "commands" ].Size() == 50, "API: %d Befehle", (int)list[ "commands" ].Size() );
+			app.show.path.clear();
+		}
+		//token
+		const std::string t1 = ApiNewToken(), t2 = ApiNewToken();
+		T( t1.size() == 32 && t1 != t2 && t1.find_first_not_of( "0123456789abcdef" ) == std::string::npos, "API: Token 32 Hex-Zeichen, jedes Mal neu" );
+		//---- HTTP: only with token, no web pages, answers come from the UI thread
+		const int port        = 18093;
+		const std::string tok = t1;
+		std::string werr;
+		const bool up = app.web.Start( port, tok, WriteJson( ApiCommandList(), false ), &werr, true );
+		T( up, "API-Server auf 127.0.0.1:%d%s%s", port, werr.empty() ? "" : " - ", werr.c_str() );
+		//raw request from a second thread; pump = the UI thread answers meanwhile
+		auto rawHttp = [ port ]( const std::string& raw ) {
+			std::string resp;
+			SOCKET k = socket( AF_INET, SOCK_STREAM, IPPROTO_TCP );
+			sockaddr_in a{};
+			a.sin_family      = AF_INET;
+			a.sin_port        = htons( (u_short)port );
+			a.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+			if( connect( k, (sockaddr*)&a, sizeof( a ) ) == 0 )
+			{
+				send( k, raw.data(), (int)raw.size(), 0 );
+				char buf[ 8192 ];
+				int n;
+				while( ( n = recv( k, buf, sizeof( buf ), 0 ) ) > 0 ) resp.append( buf, n );
+			}
+			closesocket( k );
+			return resp;
+		};
+		auto http = [ & ]( const std::string& raw, bool pump = true ) {
+			std::string resp;
+			std::atomic< bool > done{ false };
+			std::thread th( [ & ] {
+				resp = rawHttp( raw );
+				done = true;
+			} );
+			for( double te = Now() + 10; !done && Now() < te; Sleep( 2 ) )
+				if( pump ) app.ApiPump();
+			th.join();
+			return resp;
+		};
+		auto post = [ & ]( const std::string& path, const std::string& body, const std::string& extra ) {
+			return "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string( port ) + "\r\n" + extra + "Content-Type: application/json\r\nContent-Length: " + std::to_string( body.size() ) + "\r\n\r\n" + body;
+		};
+		const std::string auth = "Authorization: Bearer " + tok + "\r\n";
+		if( up )
+		{
+			const std::string h1 = http( post( "/api/v1/call", "{\"cmd\":\"show.get\"}", "" ) );
+			const std::string h2 = http( post( "/api/v1/call", "{\"cmd\":\"show.get\"}", "Authorization: Bearer falsch\r\n" ) );
+			const std::string h3 = http( post( "/api/v1/call", "{\"cmd\":\"show.get\"}", auth + "Origin: https://example.com\r\n" ) );
+			const std::string h4 = http( "POST /api/v1/call HTTP/1.1\r\nHost: evil.example:" + std::to_string( port ) + "\r\n" + auth + "Content-Length: 2\r\n\r\n{}" );
+			T( h1.rfind( "HTTP/1.1 401", 0 ) == 0 && h2.rfind( "HTTP/1.1 401", 0 ) == 0, "API-HTTP: ohne / mit falschem Token 401" );
+			T( h3.rfind( "HTTP/1.1 403", 0 ) == 0 && h4.rfind( "HTTP/1.1 403", 0 ) == 0, "API-HTTP: Webseiten (Origin) und fremder Host-Name 403" );
+			T( !h1.empty() && h1.find( "Access-Control-Allow-Origin" ) == std::string::npos, "API-HTTP: kein CORS-Header" );
+			const std::string h5 = http( "GET /api/v1/commands HTTP/1.1\r\nHost: localhost\r\n" + auth + "\r\n" );
+			T( h5.rfind( "HTTP/1.1 200", 0 ) == 0 && h5.find( "\"library.search\"" ) != std::string::npos, "API-HTTP: GET /api/v1/commands" );
+			const std::string h6 = http( post( "/api/v1/call", "{\"cmd\":\"show.get\",\"args\":{\"parts\":[\"fixtures\"]}}", auth + "X-LS-Client: Selbsttest\r\n" ) );
+			Json j6;
+			const size_t b6 = h6.find( "\r\n\r\n" );
+			const bool p6   = b6 != std::string::npos && ParseJson( h6.substr( b6 + 4 ), j6 );
+			T( h6.rfind( "HTTP/1.1 200", 0 ) == 0 && p6 && j6[ "ok" ].B() && j6[ "result" ][ "fixtures" ].Size() == s.fixtures.size(), "API-HTTP: POST show.get (%d Lampen)", (int)j6[ "result" ][ "fixtures" ].Size() );
+			T( !app.apiLog.empty() && app.apiLog.back().find( "Selbsttest" ) != std::string::npos, "API: Aufruf steht im Protokoll (%s)", app.apiLog.empty() ? "-" : app.apiLog.back().c_str() );
+			const std::string h7 = http( post( "/api/v1/call", "{kaputt", auth ) );
+			const std::string h8 = http( "POST /api/v1/call HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth + "Content-Length: 5000000\r\n\r\n" );
+			T( h7.rfind( "HTTP/1.1 400", 0 ) == 0 && h8.rfind( "HTTP/1.1 413", 0 ) == 0, "API-HTTP: kaputtes JSON 400, zu großer Body 413" );
+			//nobody answers (UI thread busy): the request gives up after the wait and is not run later
+			const std::string h9 = http( post( "/api/v1/call", "{\"cmd\":\"show.get\"}", auth ), false );
+			T( h9.rfind( "HTTP/1.1 503", 0 ) == 0 && !app.web.Pending(), "API-HTTP: ohne Antwort des Programms nach %d s 503, Auftrag verworfen", WebServer::kWaitMs / 1000 );
+		}
+		app.web.Stop();
+		T( !app.web.Running(), "API-Server gestoppt" );
+		app.apiLog.clear();
+	}
 	//---- 1.2: extra decks / risers
 	{
 		app.BuildDemo();
@@ -4430,6 +4915,346 @@ int RunSelfTest( App& app, const std::string& dir )
 		const FixtureInst* back = s.FindFixture( id16 );
 		T( (int)s.universes.size() == 16 && ports.size() == 16 && dmxOk && sacnOk && ld && back && back->universe == 16 && back->address == 505,
 		   "16 Universes: Lampe auf 16.505, Art-Net-Ports eindeutig (%d), sACN Universe 16, Show-Datei behält alles", (int)ports.size() );
+		app.NewShow();
+	}
+	//---- 2.2: patch plan import (photos / screenshots of a patch list)
+	{
+		int u = 0, a = 0;
+		struct AC { const char* s; int u, a; bool ok; };
+		const AC ac[] = { { "1-051", 1, 51, true }, { "1.051", 1, 51, true }, { "1/51", 1, 51, true }, { "2:512", 2, 512, true }, { "563", 2, 51, true }, { "1 \xC2\xAF" "041", 1, 41, true },
+		                  { "l-O51", 1, 51, true }, { "U3 7", 3, 7, true }, { "0.0.1:12", 1, 12, true }, { "abc", 0, 0, false }, { "1-600", 0, 0, false } };
+		int good = 0;
+		std::string badA;
+		for( auto& c : ac )
+		{
+			const bool ok = ScanParseAddress( c.s, u, a );
+			if( ok == c.ok && ( !ok || ( u == c.u && a == c.a ) ) ) ++good;
+			else badA += std::string( " " ) + c.s;
+		}
+		T( good == (int)( sizeof( ac ) / sizeof( *ac ) ), "Patchplan: Adressformate 1-051, 1.051, 1/51, 563 (absolut), OCR-Fehler l-O51 ... (%d/%d)%s", good, (int)( sizeof( ac ) / sizeof( *ac ) ), badA.c_str() );
+		const bool fpOk = ScanParseFootprint( "8ch" ) == 8 && ScanParseFootprint( "8 CH" ) == 8 && ScanParseFootprint( "24-Kanal" ) == 24 && ScanParseFootprint( "13 Kanäle" ) == 13 &&
+		                  ScanParseFootprint( "Mode 2" ) == 0 && ScanParseFootprint( "UNO" ) == 0 && ScanParseFootprint( "6" ) == 6 && ScanParseFootprint( "Std (16ch)" ) == 16 &&
+		                  ScanParseFootprint( "Ich" ) == 1 && ScanParseFootprint( "lch" ) == 1 && ScanParseFootprint( "Dich" ) == 0;
+		T( fpOk, "Patchplan: Kanalzahl aus dem Modus (8ch, 8 CH, 24-Kanal, Std (16ch), OCR Ich = 1ch; Mode 2 / UNO = unbekannt)" );
+		//a table as words with boxes (what the text recognition delivers): header in two lines, a row hidden behind the header,
+		//a cut-off row at the bottom, OCR errors in the address and the type
+		auto W = []( std::vector< ScanWord >& v, const char* t, float x, float y, float w, float h = 30 ) { v.push_back( { t, x, y, x + w, y + h } ); };
+		std::vector< ScanWord > w1;
+		W( w1, "Patch", 900, 20, 120, 40 );
+		W( w1, "Gerätenr.", 20, 120, 180 ); W( w1, "Gerätetyp", 400, 120, 190 ); W( w1, "Scheinwerfer", 820, 100, 200 ); W( w1, "Modus", 860, 140, 120 );
+		W( w1, "Name", 1300, 120, 110 ); W( w1, "DMX", 1800, 100, 90 ); W( w1, "Adresse", 1770, 140, 150 ); W( w1, "Pan", 2000, 120, 70 );
+		W( w1, "1", 80, 172, 20, 14 ); W( w1, "Hidden", 400, 172, 120, 14 ); W( w1, "1-999", 1820, 172, 80, 14 );//half behind the header
+		W( w1, "1", 80, 240, 18 ); W( w1, "Prolights", 340, 240, 150 ); W( w1, "StudioCOB", 500, 240, 170 ); W( w1, "FC", 680, 240, 40 ); W( w1, "8ch", 840, 240, 60 ); W( w1, "StudioCOBFC", 1320, 240, 190 ); W( w1, "1-051", 1820, 240, 80 );
+		W( w1, "2", 80, 330, 18 ); W( w1, "Prolights", 340, 330, 150 ); W( w1, "StudioC0B", 500, 330, 170 ); W( w1, "FC", 680, 330, 40 ); W( w1, "8ch", 840, 330, 60 ); W( w1, "StudioCOBFC", 1320, 330, 190 ); W( w1, "1", 1820, 330, 14 ); W( w1, "\xC2\xAF" "031", 1836, 330, 60 );
+		W( w1, "3", 80, 420, 18 ); W( w1, "Eurolite", 340, 420, 130 ); W( w1, "LED", 480, 420, 60 ); W( w1, "Bar2", 550, 420, 70 ); W( w1, "6ch", 840, 420, 60 ); W( w1, "Bar", 1320, 420, 60 ); W( w1, "1-121", 1820, 420, 80 );
+		W( w1, "4", 80, 505, 18, 12 ); W( w1, "Eurolite", 340, 505, 130, 12 ); W( w1, "1-127", 1820, 505, 80, 12 );//cut off at the image edge
+		ScanResult sr;
+		ScanParseWords( w1, 0, sr );
+		const bool t1 = sr.rows.size() == 3 && sr.rows[ 0 ].id == 1 && sr.rows[ 0 ].type == "Prolights StudioCOB FC" && sr.rows[ 0 ].mode == "8ch" && sr.rows[ 0 ].universe == 1 && sr.rows[ 0 ].address == 51 &&
+		                sr.rows[ 1 ].address == 31 && sr.rows[ 2 ].type == "Eurolite LED Bar2" && sr.rows[ 2 ].footprint == 6 && sr.rows[ 2 ].name == "Bar" && sr.rows[ 2 ].address == 121;
+		T( t1, "Patchplan: Tabelle aus Wörtern (zweizeilige Kopfzeile, verdeckte + abgeschnittene Zeile ignoriert, '1 ¯031'): %d Zeilen", (int)sr.rows.size() );
+		//second image of the same list (scrolled): one row again, one new row without a readable number
+		std::vector< ScanWord > w2;
+		W( w2, "Gerätenr.", 20, 120, 180 ); W( w2, "Gerätetyp", 400, 120, 190 ); W( w2, "Modus", 860, 140, 120 ); W( w2, "Name", 1300, 120, 110 ); W( w2, "Adresse", 1770, 140, 150 );
+		W( w2, "3", 80, 240, 18 ); W( w2, "Eurolite", 340, 240, 130 ); W( w2, "LED", 480, 240, 60 ); W( w2, "Bar2", 550, 240, 70 ); W( w2, "6ch", 840, 240, 60 ); W( w2, "Bar", 1320, 240, 60 ); W( w2, "1-121", 1820, 240, 80 );
+		W( w2, "Generic", 400, 330, 120 ); W( w2, "RGBW", 530, 330, 90 ); W( w2, "LED", 1320, 330, 60 ); W( w2, "1-380", 1820, 330, 80 );
+		ScanParseWords( w2, 1, sr );
+		ScanFillIds( sr );
+		ScanFillFootprints( sr );
+		const bool t2 = sr.rows.size() == 4 && sr.duplicates == 1 && sr.rows[ 3 ].id == 4 && !sr.rows[ 3 ].warn.empty() && sr.rows[ 3 ].address == 380 && sr.rows[ 3 ].universe == 1;
+		T( t2, "Patchplan: zwei Bilder einer Liste zusammengeführt (%d Lampen, %d doppelt), fehlende Nr. ergänzt (%d)", (int)sr.rows.size(), sr.duplicates, sr.rows.size() > 3 ? sr.rows[ 3 ].id : -1 );
+		//without a header: columns by content
+		std::vector< ScanWord > w3;
+		W( w3, "12", 20, 100, 30 ); W( w3, "Generic", 200, 100, 120 ); W( w3, "Dimmer", 330, 100, 110 ); W( w3, "1ch", 700, 100, 50 ); W( w3, "2/17", 1000, 100, 70 );
+		W( w3, "13", 20, 160, 30 ); W( w3, "Generic", 200, 160, 120 ); W( w3, "Dimmer", 330, 160, 110 ); W( w3, "1ch", 700, 160, 50 ); W( w3, "2/18", 1000, 160, 70 );
+		ScanResult s3;
+		ScanParseWords( w3, 0, s3 );
+		T( s3.rows.size() == 2 && s3.rows[ 0 ].id == 12 && s3.rows[ 0 ].universe == 2 && s3.rows[ 0 ].address == 17 && s3.rows[ 0 ].footprint == 1 && s3.rows[ 0 ].type == "Generic Dimmer",
+		   "Patchplan ohne Kopfzeile: Spalten nach Inhalt (Nr., Typ, 1ch, 2/17)" );
+		//without a header, other column order: name, plain absolute address, type, mode, number last
+		std::vector< ScanWord > w5;
+		const char* nm5[] = { "Front 1", "Front 2", "Front 3", "Back 1" };
+		const char* ad5[] = { "1", "9", "17", "563" };
+		for( int i = 0; i < 4; ++i )
+		{
+			const float y = 100.0f + i * 60;
+			W( w5, nm5[ i ], 20, y, 130 );
+			W( w5, ad5[ i ], 300, y, 50 );
+			if( i < 3 ) { W( w5, "Prolights", 500, y, 150 ); W( w5, "StudioCOB", 660, y, 170 ); W( w5, "FC", 840, y, 40 ); W( w5, "8ch", 1000, y, 60 ); }
+			else { W( w5, "Eurolite", 500, y, 130 ); W( w5, "LED", 640, y, 60 ); W( w5, "Bar2", 710, y, 70 ); W( w5, "6ch", 1000, y, 60 ); }
+			W( w5, std::to_string( i + 1 ).c_str(), 1300, y, 20 );
+		}
+		ScanResult sx5;
+		ScanParseWords( w5, 0, sx5 );
+		const bool t5o = sx5.rows.size() == 4 && sx5.rows[ 0 ].id == 1 && sx5.rows[ 0 ].type == "Prolights StudioCOB FC" && sx5.rows[ 0 ].name == "Front 1" && sx5.rows[ 0 ].address == 1 &&
+		                 sx5.rows[ 0 ].footprint == 8 && sx5.rows[ 2 ].address == 17 && sx5.rows[ 3 ].id == 4 && sx5.rows[ 3 ].universe == 2 && sx5.rows[ 3 ].address == 51 && sx5.rows[ 3 ].type == "Eurolite LED Bar2";
+		T( t5o, "Patchplan ohne Kopfzeile, andere Spaltenfolge (Name, Adresse 563, Typ, Modus, Nr.): %d Lampen, Nr. %d Typ '%s' Name '%s', letzte %d.%03d", (int)sx5.rows.size(),
+		   sx5.rows.empty() ? -1 : sx5.rows[ 0 ].id, sx5.rows.empty() ? "" : sx5.rows[ 0 ].type.c_str(), sx5.rows.empty() ? "" : sx5.rows[ 0 ].name.c_str(), sx5.rows.size() > 3 ? sx5.rows[ 3 ].universe : 0, sx5.rows.size() > 3 ? sx5.rows[ 3 ].address : 0 );
+		//without a header: universe and address in their own columns
+		std::vector< ScanWord > w6;
+		const char* un6[] = { "1", "1", "2", "2" };
+		const char* ad6[] = { "1", "9", "1", "9" };
+		for( int i = 0; i < 4; ++i )
+		{
+			const float y = 100.0f + i * 60;
+			W( w6, std::to_string( i + 1 ).c_str(), 20, y, 20 );
+			W( w6, "Generic", 200, y, 120 ); W( w6, "PAR", 330, y, 60 );
+			W( w6, un6[ i ], 600, y, 20 );
+			W( w6, ad6[ i ], 800, y, 20 );
+		}
+		ScanResult sx6;
+		ScanParseWords( w6, 0, sx6 );
+		const bool t6o = sx6.rows.size() == 4 && sx6.rows[ 2 ].id == 3 && sx6.rows[ 2 ].universe == 2 && sx6.rows[ 2 ].address == 1 && sx6.rows[ 1 ].universe == 1 && sx6.rows[ 1 ].address == 9;
+		T( t6o, "Patchplan ohne Kopfzeile: Universe und Adresse in eigenen Spalten (%d Lampen, Nr. 3 = %d.%03d)", (int)sx6.rows.size(), sx6.rows.size() > 2 ? sx6.rows[ 2 ].universe : 0, sx6.rows.size() > 2 ? sx6.rows[ 2 ].address : 0 );
+		//footprint from the address gaps when the mode does not say it
+		ScanResult s4;
+		for( int i = 0; i < 3; ++i ) { ScanRow r; r.id = i + 1; r.type = "Prolights EVO90F"; r.mode = "UNO"; r.universe = 1; r.address = 1 + i; s4.rows.push_back( r ); }
+		{ ScanRow r; r.id = 4; r.type = "Par"; r.mode = "x"; r.universe = 1; r.address = 10; s4.rows.push_back( r ); }
+		ScanFillFootprints( s4 );
+		T( s4.rows[ 0 ].footprint == -1 && s4.rows[ 3 ].footprint == 0, "Patchplan: Kanalzahl aus den Adressabständen (UNO -> höchstens 1)" );
+		//suggestions for unknown lamp types (offline)
+		auto edFp = []( const std::string& t, const std::string& m, int fp ) { return ScanSuggestFixture( t, m, fp, nullptr ); };
+		EdFixture e1 = edFp( "Prolights LumiPar18QT", "4ch", 4 ), e2 = edFp( "BeamZ LCB144 MKII", "24ch", 24 ), e3 = edFp( "Prolights EVO90F", "UNO", -1 ), e4 = edFp( "Eurolite LED Bar2 252-10", "6ch", 6 );
+		const bool sug = e1.Footprint( 0 ) == 4 && e1.pool[ e1.modes[ 0 ].ch[ 3 ] ].type == EdType::White && e2.pixels == 8 && e2.Footprint( 0 ) == 24 && e2.category == 3 &&
+		                 e3.Footprint( 0 ) == 1 && e3.pool[ 0 ].type == EdType::Dimmer && e4.Footprint( 0 ) == 6 && e4.category == 3 && e4.pixels == 0 && e1.manufacturer == "Prolights" && e2.name == "LCB144 MKII";
+		T( sug, "Patchplan: Vorschlag für unbekannte Lampen (18QT -> RGBW, LCB144 24ch -> 8 Pixel RGB, Evo UNO -> Dimmer, Leiste 6ch)" );
+		//answer of the AI (JSON) -> rows + channel layouts
+		const char* ai = "Here you go:\n{\"rows\":[{\"id\":9,\"type\":\"Eurolite LED Bar2 252-10\",\"mode\":\"6ch\",\"name\":\"Bar\",\"universe\":1,\"address\":121,\"channels\":6,\"image\":1},"
+		                 "{\"id\":15,\"type\":\"BeamZ LCB144 MKII\",\"mode\":\"24ch\",\"name\":\"LCB\",\"universe\":1,\"address\":300,\"channels\":24,\"image\":2},"
+		                 "{\"id\":20,\"type\":\"Some Par\",\"mode\":\"\",\"universe\":0,\"address\":530,\"channels\":0,\"image\":2}],"
+		                 "\"types\":[{\"type\":\"Eurolite LED Bar2 252-10\",\"manufacturer\":\"Eurolite\",\"model\":\"LED Bar 2 RGBA 252/10\",\"kind\":\"bar\",\"channels\":[\"red\",\"green\",\"blue\",\"amber\",\"dimmer\",\"strobe\"],\"pixels\":0,\"beam\":40},"
+		                 "{\"type\":\"BeamZ LCB144 MKII\",\"manufacturer\":\"BeamZ\",\"model\":\"LCB144 MKII\",\"kind\":\"bar\",\"channels\":[],\"pixels\":8,\"pixelChannels\":[\"red\",\"green\",\"blue\"]}],\"notes\":\"\"}\nDone.";
+		ScanResult s5;
+		std::string err5;
+		const bool p5 = ScanAiParse( ai, s5, &err5 );
+		EdFixture h1 = p5 && s5.hints.size() == 2 ? ScanSuggestFixture( s5.hints[ 0 ].type, "6ch", 6, &s5.hints[ 0 ] ) : EdFixture();
+		EdFixture h2 = p5 && s5.hints.size() == 2 ? ScanSuggestFixture( s5.hints[ 1 ].type, "24ch", 24, &s5.hints[ 1 ] ) : EdFixture();
+		const bool t5 = p5 && s5.rows.size() == 3 && s5.rows[ 2 ].universe == 2 && s5.rows[ 2 ].address == 18 && s5.rows[ 1 ].img == 1 && h1.Footprint( 0 ) == 6 &&
+		                h1.pool[ h1.modes[ 0 ].ch[ 3 ] ].type == EdType::Amber && h1.pool[ h1.modes[ 0 ].ch[ 4 ] ].type == EdType::Dimmer && h1.beamMin == 40 && h2.pixels == 8 && h2.Footprint( 0 ) == 24;
+		T( t5, "Patchplan: KI-Antwort (JSON zwischen Text) -> 3 Lampen, absolute Adresse 530 = 2.018, Kanalbelegung R G B A Dimmer Strobe / 8 Pixel %s", err5.c_str() );
+		//matching to the library: a generic type is found with its mode, a typo in the name still matches
+		ScanResult s6;
+		{ ScanRow r; r.id = 1; r.type = "Generic LED PAR RGBW"; r.mode = "6ch"; r.footprint = 6; r.universe = 1; r.address = 1; s6.rows.push_back( r ); }
+		{ ScanRow r; r.id = 2; r.type = "Generic LED PAR RGBVV"; r.mode = "6ch"; r.footprint = 6; r.universe = 1; r.address = 7; s6.rows.push_back( r ); }
+		{ ScanRow r; r.id = 3; r.type = "Selftest Unbekannt XQ-7"; r.mode = "3ch"; r.footprint = 3; r.universe = 1; r.address = 13; s6.rows.push_back( r ); }
+		std::vector< ScanGroup > g6 = ScanGroupRows( s6, app.lib );
+		const FixtureDef* parDef = app.lib.Find( "generic/generic/led-par-rgbw" );
+		const bool t6 = g6.size() == 3 && parDef && g6[ 0 ].pick == 0 && g6[ 0 ].cands[ 0 ].def == parDef && parDef->modes[ g6[ 0 ].mode ].Footprint() == 6 && g6[ 1 ].pick >= 0 &&
+		                g6[ 1 ].cands[ g6[ 1 ].pick ].def == parDef && g6[ 2 ].pick < 0 && g6[ 2 ].ed.Footprint( 0 ) == 3;
+		T( t6, "Patchplan: Bibliothek - Generic LED PAR RGBW 6ch gefunden (%.2f), Tippfehler RGBVV auch (%.2f), Unbekanntes -> neue Lampe", g6.size() > 0 ? g6[ 0 ].Score() : 0.0f, g6.size() > 1 ? g6[ 1 ].Score() : 0.0f );
+		//take over into a new show: numbers, addresses, the new lamp type in library\user
+		app.scan_.res = s6;
+		app.scan_.have = true;
+		app.scan_.rowOn.assign( s6.rows.size(), 1 );
+		app.ScanRebuildGroups();
+		app.scan_.newShow = true;
+		const int n7 = app.ScanApply();
+		const FixtureInst* f3 = app.show.FindFixture( 3 );
+		const FixtureInst* f2 = app.show.FindFixture( 2 );
+		const bool t7 = n7 == 3 && app.show.fixtures.size() == 3 && f2 && f2->address == 7 && f2->def == parDef && f3 && f3->address == 13 && f3->def && f3->def->id.rfind( "user/selftest/", 0 ) == 0 &&
+		                f3->M() && f3->M()->Footprint() == 3 && !app.show.trusses.empty();
+		T( t7, "Patchplan übernehmen: neue Show, 3 Lampen mit Nr. und Adresse aus dem Plan, neuer Lampentyp %s", f3 && f3->def ? f3->def->id.c_str() : "-" );
+		//the same type again reuses the lamp type of the first import
+		const std::string firstId = f3 && f3->def ? f3->def->id : "";
+		app.scan_.newShow = false;
+		app.ScanRebuildGroups();
+		app.ScanApply();
+		const FixtureInst* again = nullptr;
+		if( app.show.fixtures.size() == 6 )
+			for( size_t k = 3; k < 6; ++k )
+				if( app.show.fixtures[ k ].def && app.show.fixtures[ k ].def->id == firstId ) again = &app.show.fixtures[ k ];
+		T( again && again->def && again->def->id == firstId && again->pos.z > app.show.stage.depth * 0.5f, "Patchplan in die aktuelle Show: gleicher neuer Typ wird wiederverwendet, Lampen vor der Bühne" );
+		//clean up the test lamp type
+		{
+			const std::string libRoot = app.exeDir + "\\library";
+			if( const FixtureDef* d = app.lib.Find( firstId ) ) DeleteFileA( d->source.c_str() );
+			RemoveDirectoryA( ( libRoot + "\\user\\selftest" ).c_str() );
+			std::string mp = libRoot + "\\user\\manufacturers.json", mt;
+			Json mj;
+			if( ReadText( mp, mt ) && ParseJson( mt, mj ) && mj.IsObj() )
+			{
+				mj.o.erase( std::remove_if( mj.o.begin(), mj.o.end(), []( const std::pair< std::string, Json >& kv ) { return kv.first == "selftest"; } ), mj.o.end() );
+				if( mj.o.empty() ) DeleteFileA( mp.c_str() );
+				else WriteText( mp, WriteJson( mj, true ) );
+			}
+		}
+		app.ScanClose();
+		app.NewShow();
+		//the real recognition with the two screenshots of a console patch list (testdata), if present
+		const std::string td = app.exeDir + "\\testdata\\patchscan\\";
+		auto realScan = [ & ]( const char* f1, const char* f2, const char* what ) {
+			ScanResult so;
+			for( int i = 0; i < 2; ++i )
+			{
+				ScanImage im;
+				std::vector< ScanWord > ws;
+				if( ScanLoadImage( td + ( i ? f2 : f1 ), im ) && ScanOcrImage( im, ws, nullptr ) ) ScanParseWords( ws, i, so );
+			}
+			ScanFillIds( so );
+			ScanFillFootprints( so );
+			static const int ex[ 17 ][ 3 ] = { { 1, 51, 8 }, { 2, 31, 8 }, { 3, 41, 8 }, { 4, 61, 8 }, { 5, 11, 4 }, { 6, 21, 4 }, { 7, 1, -1 }, { 8, 2, -1 }, { 9, 121, 6 }, { 10, 71, 6 },
+			                                   { 11, 81, 6 }, { 12, 91, 6 }, { 13, 101, 6 }, { 14, 111, 6 }, { 15, 300, 24 }, { 16, 340, 24 }, { 17, 380, 0 } };
+			int right = 0;
+			std::string wrong;
+			for( int i = 0; i < 17 && i < (int)so.rows.size(); ++i )
+			{
+				const ScanRow& r = so.rows[ i ];
+				if( r.id == ex[ i ][ 0 ] && r.universe == 1 && r.address == ex[ i ][ 1 ] && r.footprint == ex[ i ][ 2 ] ) ++right;
+				else wrong += " " + std::to_string( r.id ) + ":" + std::to_string( r.address );
+			}
+			T( so.rows.size() == 17 && right == 17, "Patchplan echt (Windows-Texterkennung, %s): %d Lampen, %d/17 Nr./Adresse/Kanäle richtig%s", what, (int)so.rows.size(), right, wrong.c_str() );
+		};
+		if( ScanOcrAvailable() && GetFileAttributesA( ( td + "patch1.png" ).c_str() ) != INVALID_FILE_ATTRIBUTES )
+		{
+			realScan( "patch1.png", "patch2.png", "2 Screenshots eines Pults" );
+			if( GetFileAttributesA( ( td + "foto_handy1.jpg" ).c_str() ) != INVALID_FILE_ATTRIBUTES )
+				realScan( "foto_handy1.jpg", "foto_handy2.jpg", "dieselben als schräges, unscharfes Handyfoto mit Spiegelung" );
+		}
+		else
+			Info( "Patchplan echt: übersprungen (keine Windows-Texterkennung oder testdata\\patchscan fehlt)" );
+	}
+	//---- 2.2: patch list from a file (MVR with GDTF, CSV / text tables)
+	{
+		auto near3 = []( const V3& a, const V3& b, float tol = 0.01f ) { return Len( a - b ) < tol; };
+		//MVR matrix (mm, z up, lamp hangs) -> LightStage (m, y up, lamp stands at rotation 0)
+		V3 p1, r1, p2, r2, p3, r3;
+		const bool mOk = PatchMvrMatrix( "{1.000000,0.000000,0.000000}{0.000000,1.000000,0.000000}{0.000000,0.000000,1.000000}{2000.000000,-3000.000000,5000.000000}", p1, r1 ) &&
+		                 PatchMvrMatrix( "{0,1,0}{-1,0,0}{0,0,1}{0,0,0}", p2, r2 ) && PatchMvrMatrix( "{1,0,0}{0,0.7071068,0.7071068}{0,-0.7071068,0.7071068}{0,0,0}", p3, r3 ) && !PatchMvrMatrix( "{1,0,0}{0,1,0}", p3, r3 );
+		const V3 d1 = XformD( RotEuler( r1 ), V3( 0, 1, 0 ) ), d2 = XformD( RotEuler( r2 ), V3( 0, 1, 0 ) ), x2 = XformD( RotEuler( r2 ), V3( 1, 0, 0 ) ), d3 = XformD( RotEuler( r3 ), V3( 0, 1, 0 ) );
+		T( mOk && near3( p1, V3( 2, 5, 3 ) ) && near3( r1, V3( 180, 0, 0 ), 0.05f ) && near3( d1, V3( 0, -1, 0 ) ) && near3( d2, V3( 0, -1, 0 ) ) && near3( x2, V3( 0, 0, -1 ) ) && near3( d3, V3( 0, -0.7071f, -0.7071f ) ),
+		   "MVR-Matrix: Position (%.1f %.1f %.1f), hängend = Drehung (%.0f %.0f %.0f), gedreht / geneigt: Strahl (%.2f %.2f %.2f)", p1.x, p1.y, p1.z, r1.x, r1.y, r1.z, d3.x, d3.y, d3.z );
+		//an MVR file: lamps in a group (places add up), a GDTF lamp type inside, one type only by name, one lamp without address
+		const char* gdtf =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<GDTF DataVersion=\"1.2\"><FixtureType Name=\"MVR Spot\" ShortName=\"MSpot\" LongName=\"MVR Spot\" Manufacturer=\"Selftest\">"
+			"<DMXModes><DMXMode Name=\"Standard\" Geometry=\"Base\"><DMXChannels>"
+			"<DMXChannel Offset=\"1\"><LogicalChannel Attribute=\"Dimmer\"><ChannelFunction Attribute=\"Dimmer\" DMXFrom=\"0/1\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"2,3\"><LogicalChannel Attribute=\"Pan\"><ChannelFunction Attribute=\"Pan\" DMXFrom=\"0/2\" PhysicalFrom=\"-270\" PhysicalTo=\"270\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"4,5\"><LogicalChannel Attribute=\"Tilt\"><ChannelFunction Attribute=\"Tilt\" DMXFrom=\"0/2\" PhysicalFrom=\"-130\" PhysicalTo=\"130\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"6\"><LogicalChannel Attribute=\"ColorAdd_R\"><ChannelFunction Attribute=\"ColorAdd_R\" DMXFrom=\"0/1\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"7\"><LogicalChannel Attribute=\"ColorAdd_G\"><ChannelFunction Attribute=\"ColorAdd_G\" DMXFrom=\"0/1\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"8\"><LogicalChannel Attribute=\"ColorAdd_B\"><ChannelFunction Attribute=\"ColorAdd_B\" DMXFrom=\"0/1\"/></LogicalChannel></DMXChannel>"
+			"</DMXChannels></DMXMode><DMXMode Name=\"Basic\" Geometry=\"Base\"><DMXChannels>"
+			"<DMXChannel Offset=\"1\"><LogicalChannel Attribute=\"Dimmer\"><ChannelFunction Attribute=\"Dimmer\" DMXFrom=\"0/1\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"2\"><LogicalChannel Attribute=\"Pan\"><ChannelFunction Attribute=\"Pan\" DMXFrom=\"0/1\" PhysicalFrom=\"-270\" PhysicalTo=\"270\"/></LogicalChannel></DMXChannel>"
+			"<DMXChannel Offset=\"3\"><LogicalChannel Attribute=\"Tilt\"><ChannelFunction Attribute=\"Tilt\" DMXFrom=\"0/1\" PhysicalFrom=\"-130\" PhysicalTo=\"130\"/></LogicalChannel></DMXChannel>"
+			"</DMXChannels></DMXMode></DMXModes></FixtureType></GDTF>";
+		const char* scene =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<GeneralSceneDescription verMajor=\"1\" verMinor=\"5\" provider=\"Selftest\" providerVersion=\"2.2\">\n<UserData/>\n<Scene><Layers><Layer name=\"Rig\" uuid=\"1\"><ChildList>\n"
+			"<GroupObject name=\"Back truss\" uuid=\"2\"><Matrix>{1.0,0.0,0.0}{0.0,1.0,0.0}{0.0,0.0,1.0}{0.0,2000.0,0.0}</Matrix><ChildList>\n"
+			"<Fixture name=\"Spot L\" uuid=\"3\"><Matrix>{1,0,0}{0,1,0}{0,0,1}{-2000,0,5000}</Matrix><GDTFSpec>Selftest@MVR Spot@v1.gdtf</GDTFSpec><GDTFMode>Standard</GDTFMode>"
+			"<Addresses><Address break=\"1\">900</Address><Address break=\"0\">1</Address></Addresses><FixtureID>101</FixtureID><UnitNumber>1</UnitNumber></Fixture>\n"
+			"<Fixture name=\"Spot R\" uuid=\"4\"><Matrix>{1,0,0}{0,1,0}{0,0,1}{2000,0,5000}</Matrix><GDTFSpec>Selftest@MVR Spot@v1</GDTFSpec><GDTFMode>Standard</GDTFMode>"
+			"<Addresses><Address break=\"0\">2.21</Address></Addresses><FixtureID>102</FixtureID></Fixture>\n</ChildList></GroupObject>\n"
+			"<Fixture name=\"Floor Par\" uuid=\"5\"><Matrix>{1,0,0}{0,-1,0}{0,0,-1}{0,-1000,0}</Matrix><GDTFSpec>Generic@LED PAR RGBW@2024.gdtf</GDTFSpec><GDTFMode>6ch</GDTFMode>"
+			"<Addresses><Address break=\"0\">530</Address></Addresses><FixtureID>7</FixtureID></Fixture>\n"
+			"<Fixture name=\"Spare &amp; unpatched\" uuid=\"6\"><Matrix>{1,0,0}{0,1,0}{0,0,1}{0,0,0}</Matrix><GDTFSpec>Selftest@MVR Spot@v1.gdtf</GDTFSpec><GDTFMode>Basic</GDTFMode><Addresses/><FixtureID>A1</FixtureID><UnitNumber>9</UnitNumber></Fixture>\n"
+			"</ChildList></Layer></Layers></Scene></GeneralSceneDescription>\n";
+		const std::vector< uint8_t > gz  = PatchZipStored( { { "description.xml", gdtf } } );
+		const std::vector< uint8_t > mz  = PatchZipStored( { { "GeneralSceneDescription.xml", scene }, { "Selftest@MVR Spot@v1.gdtf", std::string( gz.begin(), gz.end() ) } } );
+		const std::string mvrPath = app.exeDir + "\\selftest_patch.mvr", gdtfDir = app.exeDir + "\\selftest_gdtf";
+		WriteText( mvrPath, std::string( mz.begin(), mz.end() ) );
+		ScanResult mr;
+		MvrInfo mi;
+		std::string merr;
+		const bool rd = PatchReadMvr( mvrPath, app.lib, gdtfDir, mr, &mi, &merr );
+		const std::string spotId = "gdtf/Selftest@MVR Spot@v1.gdtf";
+		const bool t1 = rd && mr.rows.size() == 4 && mi.fixtures == 4 && mi.gdtfInFile == 1 && mi.gdtfLoaded == 1 && mi.noAddress == 1 && mi.positions && mr.rows[ 0 ].id == 7 && mr.rows[ 0 ].universe == 2 &&
+		                mr.rows[ 0 ].address == 18 && mr.rows[ 0 ].type == "Generic LED PAR RGBW" && mr.rows[ 0 ].footprint == 6 && near3( mr.rows[ 0 ].pos, V3( 0, 0, 1 ) ) && near3( mr.rows[ 0 ].rot, V3( 0, 0, 0 ), 0.05f ) &&
+		                mr.rows[ 1 ].id == 9 && mr.rows[ 1 ].address == 0 && !mr.rows[ 1 ].warn.empty() && mr.rows[ 1 ].name == "Spare & unpatched" && mr.rows[ 2 ].id == 101 && mr.rows[ 2 ].universe == 1 && mr.rows[ 2 ].address == 1 &&
+		                mr.rows[ 2 ].defId == spotId && mr.rows[ 2 ].footprint == 8 && near3( mr.rows[ 2 ].pos, V3( -2, 5, -2 ) ) && near3( mr.rows[ 2 ].rot, V3( 180, 0, 0 ), 0.05f ) && mr.rows[ 3 ].id == 102 &&
+		                mr.rows[ 3 ].universe == 2 && mr.rows[ 3 ].address == 21 && mr.rows[ 3 ].defId == spotId;
+		T( t1, "MVR lesen: %d Lampen (Gruppe verschiebt mit), Adresse absolut 530 = 2.018 und '2.21', GDTF aus der Datei geladen (%d), 1 ohne Adresse %s", (int)mr.rows.size(), mi.gdtfLoaded, merr.c_str() );
+		//into the window: the GDTF type is picked with its mode, the type without a file is found by name; taken over with the places of the file
+		const FixtureDef* spot = app.lib.Find( spotId );
+		const FixtureDef* par  = app.lib.Find( "generic/generic/led-par-rgbw" );
+		app.ScanClose();
+		app.NewShow();
+		app.scan_.source = 1;
+		app.scan_.usePos = true;
+		app.scan_.res    = mr;
+		app.scan_.have   = true;
+		app.scan_.rowOn.clear();
+		for( auto& r : mr.rows ) app.scan_.rowOn.push_back( r.address > 0 );
+		app.ScanRebuildGroups();
+		const std::vector< ScanGroup >& mg = app.scan_.groups;
+		const ScanGroup* gSpot = nullptr;
+		const ScanGroup* gPar  = nullptr;
+		for( auto& g : mg )
+		{
+			if( g.pick >= 0 && g.cands[ g.pick ].def == spot && g.modeText == "Standard" ) gSpot = &g;
+			if( g.pick >= 0 && g.cands[ g.pick ].def == par ) gPar = &g;
+		}
+		T( spot && par && mg.size() == 3 && gSpot && spot->modes[ gSpot->mode ].name == "Standard" && gSpot->Score() == 1.0f && gPar && par->modes[ gPar->mode ].Footprint() == 6,
+		   "MVR zuordnen: GDTF-Lampentyp der Datei mit Modus Standard gewählt, 'Generic@LED PAR RGBW' über den Namen in der Bibliothek gefunden (%d Typen)", (int)mg.size() );
+		app.scan_.newShow = true;
+		const int nm = app.ScanApply();
+		const FixtureInst* a101 = app.show.FindFixture( 101 );
+		const FixtureInst* a102 = app.show.FindFixture( 102 );
+		const FixtureInst* a7   = app.show.FindFixture( 7 );
+		T( nm == 3 && app.show.fixtures.size() == 3 && a101 && a101->def == spot && a101->universe == 1 && a101->address == 1 && near3( a101->pos, V3( -2, 5, -2 ), 0.02f ) && fabsf( a101->rot.x - 180 ) < 0.1f && a102 && a102->universe == 2 &&
+		   a102->address == 21 && a7 && a7->def == par && a7->universe == 2 && a7->address == 18 && near3( a7->pos, V3( 0, 0, 1 ), 0.02f ) && app.show.trusses.size() == 1 && a101->mount == MountType::Truss,
+		   "MVR übernehmen: %d Lampen an den Plätzen der Datei, hängende Reihe bekommt eine Traverse (%d), Lampe ohne Adresse bleibt weg", nm, (int)app.show.trusses.size() );
+		app.ScanClose();
+		app.NewShow();
+		//clean up: the test lamp type leaves the library again
+		app.lib.defs.erase( std::remove_if( app.lib.defs.begin(), app.lib.defs.end(), [ & ]( const std::unique_ptr< FixtureDef >& d ) { return d->id == spotId; } ), app.lib.defs.end() );
+		DeleteFileA( ( gdtfDir + "\\Selftest@MVR Spot@v1.gdtf" ).c_str() );
+		RemoveDirectoryA( gdtfDir.c_str() );
+		DeleteFileA( mvrPath.c_str() );
+		//CSV 1: title line above the header, German column names, quoted cell with the delimiter, empty line
+		CsvTable c1;
+		PatchCsvParse( "Patch Export;Show XY;;;;\nGer\xC3\xA4tenr.;Ger\xC3\xA4tetyp;Modus;Name;Universe;DMX-Adresse\n1;Generic LED PAR RGBW;6ch;Front L;1;1\n2;Generic LED PAR RGBW;6ch;\"Front; R\";1;7\n;;;;;\n3;Selftest Dimmer;1ch;Saal;2;100\n", c1 );
+		ScanResult s1;
+		PatchCsvRows( c1, s1 );
+		const bool cs1 = c1.delim == ';' && c1.header == 1 && c1.Columns() == 6 && c1.cols[ 0 ] == CsvCol::Id && c1.cols[ 1 ] == CsvCol::Type && c1.cols[ 2 ] == CsvCol::Mode && c1.cols[ 3 ] == CsvCol::Name && c1.cols[ 4 ] == CsvCol::Universe &&
+		                 c1.cols[ 5 ] == CsvCol::Address && s1.rows.size() == 3 && s1.rows[ 1 ].name == "Front; R" && s1.rows[ 1 ].address == 7 && s1.rows[ 1 ].footprint == 6 && s1.rows[ 2 ].id == 3 && s1.rows[ 2 ].universe == 2 &&
+		                 s1.rows[ 2 ].address == 100;
+		T( cs1, "CSV (Semikolon, Titelzeile, deutsche Spaltennamen): Kopfzeile %d, Spalten erkannt, %d Lampen, Zelle mit Trennzeichen in Anführungszeichen", c1.header + 1, (int)s1.rows.size() );
+		//CSV 2: comma, English console names, manufacturer column, "universe.address" in one column, channel count
+		CsvTable c2;
+		PatchCsvParse( "Fixture ID,Label,Manufacturer,Fixture Type,Mode Name,Patch,Channel Count\r\n101,\"MH, left\",Robe,Robin 600,Mode 1,2.101,24\r\n102,MH right,Robe,Robin 600,Mode 1,2.125,24\r\n", c2 );
+		ScanResult s2;
+		PatchCsvRows( c2, s2 );
+		const bool cs2 = c2.delim == ',' && c2.header == 0 && c2.cols[ 0 ] == CsvCol::Id && c2.cols[ 1 ] == CsvCol::Name && c2.cols[ 2 ] == CsvCol::Maker && c2.cols[ 3 ] == CsvCol::Type && c2.cols[ 4 ] == CsvCol::Mode &&
+		                 c2.cols[ 5 ] == CsvCol::Address && c2.cols[ 6 ] == CsvCol::Channels && s2.rows.size() == 2 && s2.rows[ 0 ].id == 101 && s2.rows[ 0 ].type == "Robe Robin 600" && s2.rows[ 0 ].name == "MH, left" &&
+		                 s2.rows[ 0 ].universe == 2 && s2.rows[ 0 ].address == 101 && s2.rows[ 0 ].footprint == 24 && s2.rows[ 1 ].address == 125;
+		T( cs2, "CSV (Komma, englische Pultnamen): Fixture ID / Label / Manufacturer / Fixture Type / Mode Name / Patch / Channel Count, Adresse 2.101, Typ '%s'", s2.rows.empty() ? "-" : s2.rows[ 0 ].type.c_str() );
+		//CSV 3: no header, tabs -> columns by content
+		CsvTable c3;
+		PatchCsvParse( "1\tGeneric Dimmer\t1ch\t2/17\n2\tGeneric Dimmer\t1ch\t2/18\n", c3 );
+		ScanResult s3;
+		PatchCsvRows( c3, s3 );
+		T( c3.delim == '\t' && c3.header == -1 && c3.cols[ 0 ] == CsvCol::Id && c3.cols[ 1 ] == CsvCol::Type && c3.cols[ 2 ] == CsvCol::Mode && c3.cols[ 3 ] == CsvCol::Address && s3.rows.size() == 2 && s3.rows[ 1 ].id == 2 &&
+		   s3.rows[ 1 ].universe == 2 && s3.rows[ 1 ].address == 18 && s3.rows[ 1 ].footprint == 1,
+		   "CSV ohne Kopfzeile (Tabulator): Spalten nach Inhalt (Nr., Typ, 1ch, 2/18)" );
+		//CSV 4: a UTF-16 file (Excel "Unicode text"), umlaut, universes counted from 0; then the window with a changed column
+		const std::string csvPath = app.exeDir + "\\selftest_patch.csv";
+		{
+			const char16_t* w = u"Nr;Typ;Universum;Adresse\r\n5;Nebelger\u00E4t;0;500\r\n";
+			std::string bytes = "\xFF\xFE";
+			for( const char16_t* q = w; *q; ++q ) { bytes += (char)( *q & 255 ); bytes += (char)( *q >> 8 ); }
+			WriteText( csvPath, bytes );
+		}
+		const bool op = app.ScanOpenFile( csvPath );
+		const bool cs4 = op && app.scan_.source == 2 && app.scan_.csv.encoding == "UTF-16" && app.scan_.res.rows.size() == 1 && app.scan_.res.rows[ 0 ].id == 5 && app.scan_.res.rows[ 0 ].type == "Nebelger\xC3\xA4t" &&
+		                 app.scan_.res.rows[ 0 ].universe == 1 && app.scan_.res.rows[ 0 ].address == 500 && app.scan_.rowOn.size() == 1 && app.scan_.rowOn[ 0 ] && app.scan_.groups.size() == 1;
+		bool cs5 = false;
+		if( op && app.scan_.csv.Columns() == 4 )
+		{
+			app.scan_.csv.cols[ 1 ] = CsvCol::Name;//the user says: this column is the name
+			app.ScanCsvRemap();
+			cs5 = app.scan_.res.rows.size() == 1 && app.scan_.res.rows[ 0 ].type.empty() && app.scan_.res.rows[ 0 ].name == "Nebelger\xC3\xA4t" && app.scan_.groups.size() == 1 && app.scan_.groups[ 0 ].pick < 0;
+		}
+		T( cs4 && cs5, "CSV als Datei (UTF-16, Umlaut, Universe ab 0 gezählt) im Prüffenster; Spalte umgestellt -> Lampen neu gelesen" );
+		std::vector< uint8_t > zipLike = PatchZipStored( { { "a.txt", "x" } } );
+		WriteText( csvPath, std::string( zipLike.begin(), zipLike.end() ) );
+		CsvTable c5;
+		std::string e5;
+		const bool noCsv = !PatchReadCsv( csvPath, c5, &e5 ) && !e5.empty();
+		const bool noMvr = !PatchReadMvr( csvPath, app.lib, "", s3, nullptr, &e5 );
+		T( noCsv && noMvr, "Patchliste: Excel- / ZIP-Datei ist keine Tabelle, ZIP ohne Szene ist keine MVR (%s)", e5.c_str() );
+		DeleteFileA( csvPath.c_str() );
+		app.ScanClose();
 		app.NewShow();
 	}
 	//---- language (UI texts German -> English)

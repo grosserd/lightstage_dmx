@@ -8,6 +8,9 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#ifndef _WIN32
+#include "platform/win32_compat.h"
+#endif
 
 namespace ls
 {
@@ -743,7 +746,7 @@ bool LbxFinish( Show& s, LbxJob& j, bool ok )
 	Json info = Json::Obj();
 	info.Set( "format", "lightstage-lightshow" );
 	info.Set( "version", 1 );
-	info.Set( "app", "LightStage 2.1" );
+	info.Set( "app", "LightStage 2.3" );
 	std::string name = s.path.empty() ? j.path : s.path;//unsaved show: name of the export file
 	const size_t sl  = name.find_last_of( "\\/" );
 	if( sl != std::string::npos ) name = name.substr( sl + 1 );

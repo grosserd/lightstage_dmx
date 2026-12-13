@@ -3,7 +3,11 @@
 #include "app.h"
 #include "imgui.h"
 #include "sim.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -741,8 +745,9 @@ void App::TabTimeline()
 void App::TimelineWindow()
 {
 	if( !tlWin_ ) return;
-	const ImVec2 ds = ImGui::GetIO().DisplaySize;
-	ImGui::SetNextWindowPos( ImVec2( ds.x * 0.04f, ds.y * 0.12f ), ImGuiCond_FirstUseEver );
+	const ImVec2 ds = ImGui::GetMainViewport()->Size;
+	const ImVec2 dp = ImGui::GetMainViewport()->Pos;//desktop coordinates when ImGui multi-viewports are on
+	ImGui::SetNextWindowPos( ImVec2( dp.x + ds.x * 0.04f, dp.y + ds.y * 0.12f ), ImGuiCond_FirstUseEver );
 	ImGui::SetNextWindowSize( ImVec2( ds.x * 0.92f, ds.y * 0.8f ), ImGuiCond_FirstUseEver );
 	if( ImGui::Begin( L( "Show-Time-Line###tlwin" ), &tlWin_, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ) ) TimelinePanel();
 	ImGui::End();
@@ -1156,6 +1161,20 @@ void App::TimelinePanel()
 		}
 	}
 	const float contentH = ty;
+	if( tlScrollTo_ )
+	{
+		//scroll so that this track is in view (e.g. after the audio analyzer wrote keys into it)
+		for( auto& r : rows )
+			if( r.kind != 1 && tl.tracks[ r.track ].uid == tlScrollTo_ )
+			{
+				float last = r.y + r.h;
+				for( auto& q : rows )
+					if( q.track == r.track ) last = std::max( last, q.y + q.h );
+				if( r.y < g.scrollY || last > g.scrollY + ( Y1 - Y0 ) ) g.scrollY = std::max( 0.0f, std::min( r.y - 4 * ui, last - ( Y1 - Y0 ) + 10 * ui ) );
+				break;
+			}
+		tlScrollTo_ = 0;
+	}
 	g.scrollY            = Clamp( g.scrollY, 0.0f, std::max( 0.0f, contentH - ( Y1 - Y0 ) + 20 * ui ) );
 	auto RY = [ & ]( const Row& r ) { return Y0 + r.y - g.scrollY; };
 	auto KeyY = [ & ]( const Row& r, float v ) {
@@ -1600,6 +1619,7 @@ void App::TimelinePanel()
 		for( auto& r : rows )
 		{
 			if( r.kind == 3 ) UiMark( "tl.cliprow." + std::to_string( r.track ), ImVec2( X0, RY( r ) ), ImVec2( X1, RY( r ) + r.h ) );
+			if( r.kind == 4 && tl.tracks[ r.track ].kind == TlTrackKind::Audio ) UiMark( "tl.audiorow", ImVec2( X0, RY( r ) ), ImVec2( X1, RY( r ) + r.h ) );
 			auto it = blks.find( r.track );
 			if( r.kind != 0 || it == blks.end() ) continue;
 			for( int i = 0; i < (int)it->second.size(); ++i )
@@ -1671,6 +1691,12 @@ void App::TimelinePanel()
 			{
 				const std::string f = OpenAudioDialog();
 				if( !f.empty() ) { trk.file = f; trk.name = FileStem( f ); show.dirty = true; }
+			}
+			else if( io.KeyShift && trk.kind == TlTrackKind::Audio )
+			{
+				g.drag    = 18;//mark a range for the audio analyzer
+				g.dragT0  = tl.Snap( std::max( 0.0, T( M.x ) ) );
+				aa_.selA  = aa_.selB = g.dragT0;
 			}
 			else if( io.KeyAlt )
 			{
@@ -1914,6 +1940,13 @@ void App::TimelinePanel()
 				}
 				show.dirty = true;
 			}
+	if( curvesAct && g.drag == 18 )
+	{
+		const double t = io.KeyCtrl ? std::max( 0.0, T( M.x ) ) : tl.Snap( std::max( 0.0, T( M.x ) ) );
+		aa_.selA       = std::min( g.dragT0, t );
+		aa_.selB       = std::max( g.dragT0, t );
+		if( aa_.open && aa_.selB > aa_.selA + 0.05 ) { aa_.a = aa_.selA; aa_.b = aa_.selB; }
+	}
 	if( curvesAct && g.drag == 14 )
 		if( TlTrack* t = tl.Find( g.clipTrack ) )
 		{
@@ -2199,6 +2232,26 @@ void App::TimelinePanel()
 					dl->AddLine( ImVec2( x, cy - a ), ImVec2( x, cy + a ), wc );
 				}
 				dl->AddText( ImVec2( std::max( X0, X( off ) ) + 6 * ui, y + 3 * ui ), kDim, FileName( trk.file ).c_str() );
+				//audio analyzer: marked range, and the analysed curve while its window is open
+				if( aa_.selB > aa_.selA )
+				{
+					dl->AddRectFilled( ImVec2( X( aa_.selA ), y + 1 ), ImVec2( X( aa_.selB ), y + r.h - 1 ), IM_COL32( 90, 165, 255, 45 ) );
+					dl->AddRect( ImVec2( X( aa_.selA ), y + 1 ), ImVec2( X( aa_.selB ), y + r.h - 1 ), IM_COL32( 90, 165, 255, 160 ) );
+				}
+				if( aa_.open && aa_.curve.size() > 1 )
+				{
+					std::vector< ImVec2 > poly;
+					const int n = (int)aa_.curve.size();
+					for( float x = std::max( X0, X( off + aa_.fr.t0 ) ); x < std::min( X1, X( off + aa_.fr.t0 + n * aa_.fr.step ) ); x += 1 )
+					{
+						const int i0 = Clamp( (int)( ( T( x ) - off - aa_.fr.t0 ) / aa_.fr.step ), 0, n - 1 );
+						const int i1 = Clamp( (int)( ( T( x + 1 ) - off - aa_.fr.t0 ) / aa_.fr.step ), i0 + 1, n );
+						float v      = 0;
+						for( int i = i0; i < i1; ++i ) v = std::max( v, aa_.curve[ i ] );
+						poly.push_back( ImVec2( x, y + r.h - 3 * ui - v * ( r.h - 6 * ui ) ) );
+					}
+					if( poly.size() > 1 ) dl->AddPolyline( poly.data(), (int)poly.size(), IM_COL32( 255, 196, 70, 230 ), 0, 1.5f * ui );
+				}
 			}
 			else
 			{
@@ -2418,7 +2471,7 @@ void App::TimelinePanel()
 				if( trk.kind == TlTrackKind::Fixtures ) ImGui::SetTooltip( L( "%s\n%d Lampe(n), %d Time Lane(s)\nDoppelklick = Lampen auswählen, Rechtsklick = Menü" ), trk.name.c_str(), (int)trk.fixtures.size(), (int)trk.lanes.size() );
 				else if( trk.kind == TlTrackKind::Cues ) ImGui::SetTooltip( "%s", L( "Cue-Spur: startet die Cues der Cue-Liste an ihrer Timecode-Zeit.\nDoppelklick in die Spur = neuer Cue, Ziehen = verschieben." ) );
 				else if( trk.kind == TlTrackKind::Clips ) ImGui::SetTooltip( "%s", L( "Clip-Spur: Snapshots und Effekte als Blöcke mit Ein-/Ausblendung.\nÜberlappende Blöcke blenden ineinander." ) );
-				else if( trk.kind == TlTrackKind::Audio ) ImGui::SetTooltip( L( "Audiospur: %s\nläuft mit der Time Line mit. Alt + Ziehen = verschieben, Doppelklick = andere Datei." ), trk.file.c_str() );
+				else if( trk.kind == TlTrackKind::Audio ) ImGui::SetTooltip( L( "Audiospur: %s\nläuft mit der Time Line mit. Alt + Ziehen = verschieben, Shift + Ziehen = Bereich markieren (Rechtsklick: analysieren), Doppelklick = andere Datei." ), trk.file.c_str() );
 				else if( trk.kind == TlTrackKind::Show ) ImGui::SetTooltip( L( "Lightshow-Spur: %s\nspielt die aufgezeichneten DMX-Bilder 1:1 ab (alle Kanäle ihrer Universen).\nAlt + Ziehen = verschieben, Rechtsklick = in Time Lanes umwandeln." ), trk.file.c_str() );
 			}
 			if( ImGui::BeginPopupContextItem( "##trkctx" ) )
@@ -3166,6 +3219,12 @@ void App::TimelinePanel()
 			ImGui::SetNextItemWidth( 180 * ui );
 			if( ImGui::DragFloat( L( "Start auf der Time Line (s)" ), &off, 0.01f, -3600, 36000, "%.2f" ) ) { t->offset = off; show.dirty = true; }
 			if( tlAudioData_ && tlAudioFile_ == t->file && ImGui::MenuItem( L( "Time-Line-Länge = Audiolänge" ) ) ) { tl.length = std::max( 1.0, t->offset + tlAudioData_->Seconds() ); show.dirty = true; }
+			ImGui::Separator();
+			const bool marked = aa_.selB > aa_.selA + 0.05;
+			if( ImGui::MenuItem( marked ? L( "Markierten Bereich analysieren..." ) : L( "Audio analysieren (ganze Datei)..." ), nullptr, false, tlAudioData_ && tlAudioFile_ == t->file ) )
+				AudioAnalyzeOpen( marked ? aa_.selA : 0, marked ? aa_.selB : 0 );
+			if( ImGui::IsItemHovered() ) ImGui::SetTooltip( "%s", L( "Lautstärke, Bässe, Schläge ... als Keys auf Kanäle der markierten Lampen.\nShift + Ziehen in der Audiospur markiert einen Bereich." ) );
+			if( marked && ImGui::MenuItem( L( "Markierung aufheben" ) ) ) aa_.selA = aa_.selB = -1;
 		}
 		ImGui::EndPopup();
 	}

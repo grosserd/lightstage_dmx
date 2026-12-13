@@ -1,12 +1,31 @@
 #include "dmxio.h"
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <setupapi.h>
 #include <devguid.h>
 #include <mmsystem.h>
-#include <set>
 #include <avrt.h>
+#else
+#include "platform/win32_compat.h"
+#include <filesystem>
+#include <termios.h>
+//serial port I/O with the Win32 names the code below uses (HANDLE = fd + 1)
+static BOOL WriteFile( HANDLE h, const void* d, DWORD n, DWORD* w, void* )
+{
+	ssize_t r = write( (int)(intptr_t)h - 1, d, n );
+	if( w ) *w = r > 0 ? (DWORD)r : 0;
+	return r >= 0;
+}
+static BOOL ReadFile( HANDLE h, void* d, DWORD n, DWORD* got, void* )
+{
+	ssize_t r = read( (int)(intptr_t)h - 1, d, n );
+	if( got ) *got = r > 0 ? (DWORD)r : 0;
+	return r >= 0;
+}
+#endif
+#include <set>
 #include <cmath>
 #include <random>
 
@@ -130,6 +149,7 @@ static std::vector< uint8_t > ArtPollReply( uint32_t ip, int ports )
 	return p;
 }
 
+#ifdef _WIN32
 //---------------------------------------------------------------- COM ports
 std::vector< ComPort > ListComPorts()
 {
@@ -194,6 +214,83 @@ static HANDLE OpenCom( const std::string& port )
 	return h;
 }
 
+static void CloseCom( HANDLE h ) { CloseHandle( h ); }
+#else
+//---------------------------------------------------------------- serial ports (Linux: /dev/ttyUSB*, /dev/ttyACM*)
+std::vector< ComPort > ListComPorts()
+{
+	std::vector< ComPort > r;
+	auto readLine = []( const std::string& f ) {
+		std::string s;
+		if( FILE* fp = fopen( f.c_str(), "r" ) )
+		{
+			char b[ 256 ] = {};
+			if( fgets( b, sizeof( b ), fp ) ) s = b;
+			fclose( fp );
+		}
+		while( !s.empty() && ( s.back() == '\n' || s.back() == '\r' || s.back() == ' ' ) ) s.pop_back();
+		return s;
+	};
+	std::error_code ec;
+	for( auto& e : std::filesystem::directory_iterator( "/sys/class/tty", ec ) )
+	{
+		const std::string n = e.path().filename().string();
+		if( n.rfind( "ttyUSB", 0 ) != 0 && n.rfind( "ttyACM", 0 ) != 0 ) continue;
+		ComPort c;
+		c.port = "/dev/" + n;
+		//walk up from the tty device to the USB device (idVendor / idProduct / product / manufacturer)
+		std::filesystem::path d = std::filesystem::canonical( e.path() / "device", ec );
+		std::string vid, pid, prod, manu;
+		for( int up = 0; up < 5 && !ec && !d.empty(); ++up, d = d.parent_path() )
+			if( std::filesystem::exists( d / "idVendor", ec ) )
+			{
+				vid  = readLine( ( d / "idVendor" ).string() );
+				pid  = readLine( ( d / "idProduct" ).string() );
+				prod = readLine( ( d / "product" ).string() );
+				manu = readLine( ( d / "manufacturer" ).string() );
+				break;
+			}
+		std::string vu = vid, pu = pid;
+		for( auto& ch : vu ) ch = (char)toupper( (unsigned char)ch );
+		for( auto& ch : pu ) ch = (char)toupper( (unsigned char)ch );
+		c.hwid = vid.empty() ? std::string() : "USB\\VID_" + vu + "&PID_" + pu;
+		c.name = ( manu.empty() ? std::string() : manu + " " ) + ( prod.empty() ? std::string( "Serial" ) : prod ) + " (" + n + ")";
+		c.ftdi = vu == "0403" || ToLower( c.name ).find( "dmx" ) != std::string::npos;
+		r.push_back( c );
+	}
+	std::sort( r.begin(), r.end(), []( const ComPort& a, const ComPort& b ) { return a.port.size() != b.port.size() ? a.port.size() < b.port.size() : a.port < b.port; } );
+	return r;
+}
+
+//the serial port is a file descriptor; HANDLE = fd + 1 (nullptr = not open)
+static HANDLE OpenCom( const std::string& port )
+{
+	const std::string p = port.rfind( "/dev/", 0 ) == 0 ? port : "/dev/" + port;
+	int fd              = open( p.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC );
+	if( fd < 0 ) { Log( "serial %s: %s", p.c_str(), strerror( errno ) ); return nullptr; }
+	termios t{};
+	tcgetattr( fd, &t );
+	cfmakeraw( &t );
+	cfsetispeed( &t, B115200 );//FTDI based interfaces ignore the rate (USB packets)
+	cfsetospeed( &t, B115200 );
+	t.c_cflag |= CLOCAL | CREAD;
+	t.c_cflag &= ~CRTSCTS;
+	t.c_cc[ VMIN ]  = 0;
+	t.c_cc[ VTIME ] = 2;//read timeout 0.2 s
+	tcsetattr( fd, TCSANOW, &t );
+	int bits = TIOCM_DTR | TIOCM_RTS;
+	ioctl( fd, TIOCMBIS, &bits );
+	tcflush( fd, TCIOFLUSH );
+	return (HANDLE)(intptr_t)( fd + 1 );
+}
+static int ComFd( HANDLE h ) { return (int)(intptr_t)h - 1; }
+static void CloseCom( HANDLE h )
+{
+	if( h ) close( ComFd( h ) );
+}
+
+#endif
+
 //request widget parameters (label 3); a USB Pro answers with label 3
 static bool ProbeEnttec( HANDLE h, std::string* info )
 {
@@ -233,7 +330,7 @@ std::string DmxIO::DetectEnttec( std::string* info )
 		HANDLE h = OpenCom( p.port );
 		if( !h ) continue;
 		bool ok = ProbeEnttec( h, info );
-		CloseHandle( h );
+		CloseCom( h );
 		if( ok ) return p.port;
 	}
 	return "";
@@ -270,7 +367,7 @@ bool DmxIO::OpenEnttec( const std::string& port )
 }
 void DmxIO::CloseEnttec()
 {
-	if( com_ ) CloseHandle( (HANDLE)com_ );
+	if( com_ ) CloseCom( (HANDLE)com_ );
 	com_       = nullptr;
 	enttecOpen = false;
 }
@@ -289,7 +386,7 @@ void DmxIO::OpenSockets()
 		inet_pton( AF_INET, cfg_.artnetBind.empty() ? "0.0.0.0" : cfg_.artnetBind.c_str(), &a.sin_addr );
 		a.sin_port = 0;
 		bind( s, (sockaddr*)&a, sizeof( a ) );
-		int len = sizeof( a );
+		socklen_t len = sizeof( a );
 		getsockname( s, (sockaddr*)&a, &len );
 		sendPort_ = ntohs( a.sin_port );
 		sendSock_ = (uintptr_t)s;
@@ -327,7 +424,11 @@ void DmxIO::OpenSockets()
 			setsockopt( r, SOL_SOCKET, SO_REUSEADDR, (const char*)&b, sizeof( b ) );
 			setsockopt( r, SOL_SOCKET, SO_BROADCAST, (const char*)&b, sizeof( b ) );
 			DWORD tmo = 200;
+#ifdef _WIN32
 			setsockopt( r, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof( tmo ) );
+#else
+			LsSetSockTimeout( r, SO_RCVTIMEO, tmo );
+#endif
 			sockaddr_in a{};
 			a.sin_family      = AF_INET;
 			a.sin_addr.s_addr = INADDR_ANY;
@@ -611,7 +712,7 @@ void DmxIO::InLoop()
 			continue;
 		}
 		sockaddr_in from{};
-		int fl = sizeof( from );
+		socklen_t fl = sizeof( from );
 		int n  = recvfrom( r, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fl );
 		if( n <= 0 ) continue;
 		//our own output (broadcast) comes back in: ignore it

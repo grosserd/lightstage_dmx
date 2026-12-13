@@ -2,8 +2,12 @@
 // lamp type swap / delete
 #include "app.h"
 #include "imgui.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 
 namespace ls
 {

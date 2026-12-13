@@ -160,6 +160,10 @@ void TlFanPos( Show& s, const TlTrack& t, int order, std::vector< float >& out )
 //record: writes the pass of every armed lane into its keys (thinned); returns lanes written
 int TlCommitRecord( Show& s );
 int TlCommitLane( TlLane& l, float eps );
+//2.4 audio analyzer: writes a sampled curve (timeline time, value in .x or colour) into a lane between the first and the
+//last point. mix: 0 replace, 1 multiply, 2 maximum, 3 add (with what the lane had there; a lane without keys counts as
+//1 for multiply, 0 else). Thinned with eps; the curve before / after the range stays. Returns the keys written
+int TlWriteCurve( TlLane& l, const std::vector< std::pair< double, V3 > >& pts, int mix, float eps );
 //the programmer moved a channel of this lane after the last play / locate (it has priority there)
 bool TlLaneTouched( Show& s, const TlTrack& t, const TlLane& l );
 void TlLaneRelease( Show& s, const TlTrack& t, const TlLane& l );//gives the lane's channels back to the timeline

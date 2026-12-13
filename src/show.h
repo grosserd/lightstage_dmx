@@ -544,6 +544,10 @@ struct Show
 	std::vector< GroupFader > groups;
 	std::vector< AbletonMap > ableton;
 	std::string showId;//stable id of this show (devices notice a different show)
+	//optional start view stored in the show file ("view"; the example shows set it): the camera takes it when the show is opened
+	bool hasView = false;
+	V3 viewTarget{ 0, 2.5f, 0 };
+	float viewYaw = 0, viewPitch = 12, viewDist = 17;
 	AbletonMap* FindAbleton( const std::string& id )//table bound to this device instance
 	{
 		if( id.empty() ) return nullptr;
@@ -689,6 +693,7 @@ struct Show
 	void RunCues( double dt );//running snapshot: lamps on which a group fader moved later (its values win there)
 	void ToggleSnapshot( int i, bool keepOthers = false );
 	void ReleaseAllSnapshots();
+	void RemoveSnapshot( int i );//MIDI mappings on it go, those on later snapshots follow the index
 	void LoadSnapshotToBase( int i );//writes the stored values into the programmer
 	bool RunSnapshots( double dt );//fades + layer (engine thread, called by RunEffects)
 	Projector ProjectorOut( int i ) const;//projector with the snapshots applied (render)

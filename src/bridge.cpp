@@ -1,6 +1,10 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 #include "bridge.h"
 #include "effects.h"
 #include "miditargets.h"
@@ -80,7 +84,7 @@ std::string LocalIpFor( uint32_t ip, uint16_t port )
 	if( connect( s, (sockaddr*)&to, sizeof( to ) ) == 0 )
 	{
 		sockaddr_in me{};
-		int len = sizeof( me );
+		socklen_t len = sizeof( me );
 		if( getsockname( s, (sockaddr*)&me, &len ) == 0 )
 		{
 			char b[ 32 ];
@@ -444,11 +448,15 @@ void Bridge::HttpLoop()
 		FD_ZERO( &rs );
 		FD_SET( (SOCKET)listen_, &rs );
 		timeval tv{ 0, 200000 };
-		if( select( 0, &rs, nullptr, nullptr, &tv ) <= 0 ) continue;
+		if( select( (int)( (SOCKET)listen_ + 1 ), &rs, nullptr, nullptr, &tv ) <= 0 ) continue;//nfds: ignored by Winsock, needed on Linux
 		SOCKET c = accept( (SOCKET)listen_, nullptr, nullptr );
 		if( c == INVALID_SOCKET ) continue;
 		DWORD tmo = 2000;
+#ifdef _WIN32
 		setsockopt( c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof( tmo ) );
+#else
+		LsSetSockTimeout( c, SO_RCVTIMEO, tmo );
+#endif
 		char buf[ 2048 ];
 		int n         = recv( c, buf, sizeof( buf ) - 1, 0 );
 		std::string req = n > 0 ? std::string( buf, n ) : std::string();

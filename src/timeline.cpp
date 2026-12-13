@@ -528,6 +528,50 @@ int TlCommitLane( TlLane& l, float eps )
 	l.recBuf.clear();
 	return 1;
 }
+int TlWriteCurve( TlLane& l, const std::vector< std::pair< double, V3 > >& pts, int mix, float eps )
+{
+	if( pts.empty() ) return 0;
+	TlSort( l );
+	const bool col  = l.kind == TlLaneKind::Color;
+	const double t0 = pts.front().first, t1 = pts.back().first;
+	const double gd = 0.02;//guard keys keep the old curve right before / after the range
+	bool before = false, after = false;
+	for( auto& k : l.keys )
+	{
+		before = before || k.t < t0 - 1e-6;
+		after  = after || k.t > t1 + 1e-6;
+	}
+	const bool hasKeys = !l.keys.empty();
+	const float vB = TlEval( l, t0 - gd ), vA = TlEval( l, t1 + gd );
+	const V3 cB = TlEvalColor( l, t0 - gd ), cA = TlEvalColor( l, t1 + gd );
+	std::vector< std::pair< double, V3 > > cur( pts );
+	if( mix != 0 )
+		for( auto& p : cur )
+		{
+			const V3 o = !hasKeys ? ( mix == 1 ? V3( 1, 1, 1 ) : V3( 0, 0, 0 ) ) : col ? TlEvalColor( l, p.first ) : V3( TlEval( l, p.first ), 0, 0 );
+			V3& v      = p.second;
+			if( mix == 1 ) v = V3( v.x * o.x, v.y * o.y, v.z * o.z );
+			else if( mix == 2 ) v = V3( std::max( v.x, o.x ), std::max( v.y, o.y ), std::max( v.z, o.z ) );
+			else v = V3( std::min( 1.0f, v.x + o.x ), std::min( 1.0f, v.y + o.y ), std::min( 1.0f, v.z + o.z ) );
+		}
+	l.keys.erase( std::remove_if( l.keys.begin(), l.keys.end(), [ & ]( const TlKey& k ) { return k.t >= t0 - gd - 1e-6 && k.t <= t1 + gd + 1e-6; } ), l.keys.end() );
+	std::vector< int > keep;
+	TlThin( cur, std::max( 0.0005f, eps ), col, keep );
+	auto add = [ & ]( double t, float v, const V3& c ) {
+		TlKey k;
+		k.t      = t;
+		k.interp = TlInterp::Linear;
+		if( col ) k.c = c;
+		else k.v = Saturate( v );
+		l.keys.push_back( k );
+	};
+	if( before ) add( t0 - gd, vB, cB );
+	for( int i : keep ) add( cur[ i ].first, cur[ i ].second.x, cur[ i ].second );
+	if( after ) add( t1 + gd, vA, cA );
+	TlSort( l );
+	return (int)keep.size();
+}
+
 int TlCommitRecord( Show& s )
 {
 	int n = 0;

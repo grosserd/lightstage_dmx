@@ -103,6 +103,13 @@ void Ctrl( bool down )
 		return S->opFrame >= 1;
 	} );
 }
+void Shift( bool down )
+{
+	S->ops.push_back( [ down ] {
+		if( S->opFrame == 0 ) ImGui::GetIO().AddKeyEvent( ImGuiMod_Shift, down );
+		return S->opFrame >= 1;
+	} );
+}
 void Key( ImGuiKey k )
 {
 	S->ops.push_back( [ k ] {
@@ -337,6 +344,52 @@ void App::UiTestStart( const std::string& logPath )
 	Click( "vp.quality2" );
 	Do( [ this ] { Check( quality_ == 2 && ren.quality.high && ren.quality.shadows, "Qualität Hoch per Chip: Extras an (Spiegelungen, AO, weiche Schatten)" ); } );
 	Do( [ this ] { quality_ = qualityEff_ = S->n; SaveSettings(); } );
+	Wait( 2 );
+	//2.2 visualizer in its own window (here without multi-viewports: a window inside the main window)
+	Do( [ this ] { S->a = leftW_; S->b = viewW_; } );
+	Click( "vp.float" );
+	Wait( 4 );
+	Do( [ this ] {
+		Check( visFloat_ && leftWF_ > S->a + 50 && viewW_ > 100 && uiMarks_.count( "vp.float" ), "Visualizer abkoppeln: eigenes Fenster (%d x %d), Patch %.0f statt %.0f px breit", viewW_, viewH_, leftWF_, S->a );
+	} );
+	Click( "vp.float" );
+	Wait( 4 );
+	Do( [ this ] { Check( !visFloat_ && fabs( viewW_ - S->b ) < 2, "Visualizer andocken: wieder in der Mitte, %d px breit wie vorher (%.0f)", viewW_, S->b ); } );
+	Wait( 2 );
+	//================= 2.4 audio analyzer: Shift + drag in the audio track marks a range, the analyzer opens on it
+	Do( [ this ] {
+		tlSelectTab_ = true;
+		for( auto& t : show.tl.tracks )
+			if( t.kind == TlTrackKind::Audio ) { t.file = exeDir + "\\selftest_tone.wav"; tlScrollTo_ = t.uid; }//a real file (the dropped one is only a name)
+	} );
+	Wait( 10 );
+	MoveTo( [ this, Tx ]( ImVec2& p ) {
+		ImVec4 r;
+		if( !Mark( "tl.audiorow", r ) ) return false;
+		const TlTrack* at = AudioTrack();
+		const double t0   = at ? at->offset : tlGeo_.view0;//inside the file
+		S->a = show.tl.Snap( t0 + 0.3 );
+		S->b = show.tl.Snap( t0 + 1.2 );
+		p    = ImVec2( Tx( S->a ) + 1, ( r.y + r.w ) * 0.5f );
+		return true;
+	} );
+	Shift( true );
+	Button( true );
+	MoveTo( [ Tx ]( ImVec2& p ) { p = ImVec2( Tx( S->b ) + 1, S->mouse.y ); return true; }, 10 );
+	Wait( 2 );
+	Button( false );
+	Shift( false );
+	Wait( 2 );
+	Do( [ this ] {
+		Check( fabs( aa_.selA - S->a ) < 1e-6 && fabs( aa_.selB - S->b ) < 1e-6, "Audiospur: Shift + Ziehen markiert %.2f - %.2f s (erwartet %.2f - %.2f)", aa_.selA, aa_.selB, S->a, S->b );
+		AudioAnalyzeOpen( aa_.selA, aa_.selB );
+	} );
+	Wait( 6 );
+	Do( [ this ] {
+		const double len = aa_.curve.size() * aa_.fr.step;
+		Check( aa_.open && fabs( aa_.a - S->a ) < 1e-6 && aa_.b <= S->b + 1e-6 && len > 0.3 && fabs( len - ( aa_.b - aa_.a ) ) < 0.05, "Audio-Analyzer offen auf der Markierung: %.2f - %.2f s (bis Dateiende), Kurve %.2f s", aa_.a, aa_.b, len );
+		aa_.open = false;
+	} );
 	Wait( 2 );
 }
 

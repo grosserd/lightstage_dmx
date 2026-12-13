@@ -9,14 +9,18 @@
 #include "link.h"
 #include "params.h"
 #include "bridge.h"
+#include "websrv.h"
 #include "miditargets.h"
 #include "resolume.h"
 #include "json.h"
 #include "ui_reset.h"
-#include "audio.h"
+#include "audio_analyze.h"
 #include "lbshow.h"
+#include "patchscan.h"
+#include "patchfile.h"
 #include <map>
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -51,6 +55,8 @@ public:
 	void Shutdown();
 	void Frame( float dt );//simulation + UI (call between ImGui::NewFrame and ImGui::Render)
 	bool WantsQuit() const { return quit_; }
+	bool VisualizerFloating() const { return visFloat_; }
+	bool viewports = false;//ImGui multi-viewports on (main.cpp): a floating window becomes its own OS window
 	bool ConfirmClose();//true = ok to close
 	void DropFile( const std::string& path );
 
@@ -65,6 +71,17 @@ public:
 	bool bridgeOn = false;//settings.json
 	int bridgeHttpPort = 8001;
 	void ExportManifest();
+	//2.3 AI / remote control API (api.h, websrv.h, PLAN_KI_API.md): 127.0.0.1 + token only
+	WebServer web;
+	bool apiOn   = false;//settings.json
+	int apiPort  = 8080;
+	bool apiLive = false;//commands that change what is on stage right now ("KI darf live schalten")
+	bool apiSave = true; //show.save / show.save_as ("KI darf speichern"; backup before every overwrite)
+	std::string apiToken;//settings.json (DPAPI), made on the first start of the API
+	std::deque< std::string > apiLog;//recent calls, newest last (UI)
+	void SetBlackout( bool on );//master to 0 / back to the value before (Live panel button, API)
+	void ApiPump();      //UI thread: answers the waiting API requests (Frame, and while minimized)
+	void ApiLog( const std::string& client, const std::string& cmd, const std::string& result );
 	VideoHub video;//projector inputs
 	Camera cam;
 	std::vector< int > sel;
@@ -87,7 +104,7 @@ public:
 	//helpers shared with tests / demo
 	void BuildDemo();
 	void BuildJazzDemo();//2.1 start-up demo (jazz club)
-	bool BuildShowcase( int n, std::string& title );//example shows 0..4 (--showcase <dir>)
+	bool BuildShowcase( int n, std::string& title );//example shows 0..5 (--showcase <dir>)
 	FixtureInst* AddFixture( const FixtureDef* def, int mode, int uni, int addr, const V3& pos, const V3& rot, const std::string& name );
 	static bool AimAt( Show& s, FixtureInst& f, const V3& target );
 	void NewShow();
@@ -174,6 +191,7 @@ public:
 	uint32_t tlConvert_ = 0; //Lightshow track to convert into time lanes (next frame)
 	bool TlConvertShowTrack( uint32_t uid );
 	std::string OpenLightshowDialog();
+	uint32_t tlScrollTo_ = 0;//scroll the timeline to this track (next frame)
 	uint32_t tlSelTrack_ = 0;//track selected in the timeline (3D path, K)
 	bool tlPath_         = true;//movement path of the selected track in the viewport
 	void TimelineTick();     //UI frame: audio track playback, LTC input
@@ -183,6 +201,46 @@ public:
 	std::shared_ptr< AudioData > tlAudioData_;
 	std::string tlAudioFile_, tlAudioErr_;
 	LtcInput ltcIn_;
+	//2.4 audio analyzer: a range of the audio track -> keys in time lanes (ui_audioanalyze.cpp)
+	struct AudioAnaChan
+	{
+		TlLaneKind kind = TlLaneKind::Attr;
+		Attr attr       = Attr::Dimmer;
+		int lane        = -1;//DMX track: index of the lane
+		std::string name;
+		bool on  = false;
+		float lo = 0, hi = 1;
+		V3 cLo{ 0.05f, 0.1f, 0.6f }, cHi{ 1.0f, 0.35f, 0.1f };
+	};
+	struct AudioAnaUi
+	{
+		bool open = false;
+		int page  = 0;            //0 analysis, 1 target
+		double a = 0, b = 0;      //range, timeline time
+		double selA = -1, selB = -1;//marked on the audio track (Shift + drag), timeline time
+		AudioFrames fr;           //stage 1 of the range
+		std::string frFile;
+		double frA = -1, frB = -1;
+		AudioShape sh;
+		std::vector< float > curve;
+		int hits  = 0, keys = 0;
+		float eps = 0.04f;        //thinning
+		int target = 0;           //0 selected lamps, 1 a track
+		uint32_t track = 0;
+		std::vector< AudioAnaChan > chans;
+		std::string chansKey;
+		int mix = 0;              //0 replace, 1 multiply, 2 maximum, 3 add
+		int dist = 0;             //0 all the same, 1 chase over the lamps (fan)
+		float fanTime = 0.5f;
+		int fanOrder  = 1;
+		std::string status;
+		bool autoApply = false, autoClose = false;//screenshots (--audioana 2 / 3): create the keys in the first frame that can (3: then close)
+	} aa_;
+	void AudioAnalyzeOpen( double a, double b );//a >= b: the whole file
+	void AudioAnalyzeWindow();
+	int AudioAnalyzeApply();//keys written (-1 = nothing to write)
+	const TlTrack* AudioTrack() const;
+	void AudioAnalyzeDemo( int page );//screenshots: open on the whole file; page 1 with the first lamps selected
 	void ShowOscWindow() { oscWin_ = true; }
 	void ShowResolumeWindow() { resWin_ = true; }
 	void ShowLbxWindow() { lbxWin_ = true; }
@@ -194,6 +252,53 @@ public:
 	LbxImportOptions lbiOpt_;
 	LbxImportResult lbiRes_;
 	void ShowAbletonWindow() { ablWin_ = true; }
+	//2.2: patch plan import from photos / screenshots (ui_patchscan.cpp)
+	struct ScanUi
+	{
+		bool open = false;
+		std::vector< ScanImage > imgs;
+		std::vector< unsigned > tex;//preview textures (GL), same order as imgs
+		ScanResult res;
+		std::vector< ScanGroup > groups;
+		std::vector< char > rowOn;  //rows taken over
+		std::vector< int > rowGroup;//group of each row
+		bool have = false;
+		std::thread worker;
+		std::atomic< int > state{ 0 };//0 idle, 1 recognising, 2 recognised, 3 asking for layouts, 4 layouts done
+		ScanResult pending;
+		std::vector< ScanTypeHint > layoutsIn, layoutsOut;
+		std::string err, pendingErr, workMsg;
+		bool newShow = true;
+		char libSearch[ 96 ] = {};
+		int libFor = -1;//group of the library picker
+		int editGroup = -1;//group whose new lamp type is edited
+		double started = 0;
+		//patch list from a file instead of images (patchfile.h)
+		int source = 0;     //0 images, 1 MVR, 2 CSV / text table
+		std::string file;
+		MvrInfo mvr;
+		CsvTable csv;
+		bool usePos = true; //MVR: lamps at the places of the file
+	};
+	ScanUi scan_;
+	std::string scanKey_, scanModel_ = "claude-sonnet-5-5";//settings.json (key protected with DPAPI on Windows)
+	int scanEngine_ = -1;//-1 automatic (AI with key, else text recognition), 0 text recognition, 1 AI
+	void ScanOpen();
+	bool ScanOpenFile( const std::string& path );//MVR / CSV: read, window open with the rows to check
+	void ScanCsvRemap();                         //CSV: rows again after the columns were changed
+	void ScanFileSection();                      //window: file, MVR places / CSV columns
+	std::string PatchFileDialog();               //"open" dialog for .mvr / .csv / .txt
+	bool ScanAddImage( const std::string& path );
+	void ScanRemoveImage( int i );
+	bool ScanStart( int engine );//recognition on a worker thread
+	void ScanPoll();
+	void ScanWait();             //tests: until the worker is done
+	void ScanRebuildGroups();
+	int ScanRowFootprint( int row ) const;
+	std::vector< std::string > ScanRowIssues( int row ) const;
+	int ScanApply();             //lamps into the show; returns the number added (-1 = error)
+	void ScanWindow();
+	void ScanClose();
 	std::unique_ptr< LinkSync > link;
 	void DeleteSelected();   //stands left empty by deleted lamps are removed too
 	//Delete / Backspace: a hovered list row takes it (DelRow), else what was selected last (DeleteByContext)
@@ -265,6 +370,9 @@ public:
 	size_t UndoCount() const { return undo_.size(); }
 	size_t RedoCount() const { return redo_.size(); }
 	void UndoMarkUser() { undoTouched_ = true; }//tests: the next change counts as made in the UI
+	void UndoSetLabel( const std::string& l ) { undoLabel_ = l; }//2.3: name of the next step (cleared when it is taken)
+	std::string UndoLabel() const { return undo_.empty() ? std::string() : undo_.back().label; }//step Ctrl+Z would undo
+	std::string RedoLabel() const { return redo_.empty() ? std::string() : redo_.back().label; }
 
 private:
 	void Menu();
@@ -328,12 +436,25 @@ private:
 	float sentRate_ = 0, recvRate_ = 0;
 	double rateT_ = 0;
 	bool viewportHovered_ = false;
+	//2.2 visualizer in its own window (View menu / F11): Patch and Inspector share the free middle (settings.json)
+	bool visFloat_   = false;
+	bool visPlace_   = false;//place the floating window once (just detached / loaded)
+	bool visMoved_   = false;
+	ImVec2 visPos_   = ImVec2( 0, 0 ), visSize_ = ImVec2( 0, 0 );//last floating window (screen / desktop coordinates)
+	ImVec2 vpDockPos_ = ImVec2( 0, 0 ), vpDockSize_ = ImVec2( 0, 0 );//where the docked viewport was (first detach starts there)
+	float leftWF_    = -1;//Patch width while the visualizer floats (-1 = half)
+	void SetVisFloat( bool on );
+	void VisualizerWindow();
 	int projSel_ = -1, screenSel_ = -1;//Video tab selection
 	//engine
 	void EngineLoop();
 	void PollOsc();
 	void OscListenerUpdate();
 	void BridgeListenerUpdate();
+	void ApiListenerUpdate();
+	void TabApi();
+	bool aiWin_ = false;//Help > Connect AI
+	void AiWindow();
 	bool bridgeHinted_ = false;
 	bool targetsWin_   = false;
 	char targetFilter_[ 128 ] = "";
@@ -419,7 +540,9 @@ private:
 	{
 		std::string state;
 		uint64_t seq = 0;//changes from outside up to this number are contained
+		std::string label;//2.3: what the step did ("KI: 8 Lampen hinzugefügt"), empty = UI change
 	};
+	std::string undoLabel_;//label for the next step (API)
 	std::string UndoState();
 	void RestoreState( const UndoEntry& e );
 	std::vector< UndoEntry > undo_, redo_;

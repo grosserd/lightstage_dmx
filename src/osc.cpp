@@ -1,8 +1,12 @@
 #include "osc.h"
 #include "params.h"
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 #include <cstring>
 
 namespace ls
@@ -146,7 +150,11 @@ bool OscIn::Start( int port )
 		return false;
 	}
 	DWORD tmo = 200;//so the thread notices Stop()
+#ifdef _WIN32
 	setsockopt( s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof( tmo ) );
+#else
+	LsSetSockTimeout( s, SO_RCVTIMEO, tmo );
+#endif
 	int rb = 1 << 20;
 	setsockopt( s, SOL_SOCKET, SO_RCVBUF, (const char*)&rb, sizeof( rb ) );
 	sock_ = (uintptr_t)s;
@@ -173,7 +181,7 @@ void OscIn::Loop()
 	while( run_ )
 	{
 		sockaddr_in from{};
-		int fromLen = sizeof( from );
+		socklen_t fromLen = sizeof( from );
 		int n       = recvfrom( (SOCKET)sock_, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fromLen );
 		if( n <= 0 ) continue;
 		std::vector< OscMsg > ms;

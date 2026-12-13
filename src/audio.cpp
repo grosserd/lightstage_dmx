@@ -1,22 +1,29 @@
 // LightStage 2.0: audio file + playback, LTC decoder / encoder / input
 #include "audio.h"
 #include "common.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
 #include <objbase.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#else
+#include "platform/win32_compat.h"
+#include "miniaudio.h"
+#endif
 #include <algorithm>
 #include <cmath>
 
 namespace ls
 {
+#ifdef _WIN32
 template< class T > static void Rel( T*& p )
 {
 	if( p ) p->Release();
 	p = nullptr;
 }
+#endif
 
 //================================================================ file
 float AudioData::PeakAt( double a, double b ) const
@@ -31,6 +38,7 @@ float AudioData::PeakAt( double a, double b ) const
 }
 bool LoadAudioFile( const std::string& file, AudioData& out, std::string& err )
 {
+#ifdef _WIN32
 	static std::once_flag once;
 	std::call_once( once, [] { MFStartup( MF_VERSION, MFSTARTUP_FULL ); } );
 	const HRESULT co = CoInitializeEx( nullptr, COINIT_MULTITHREADED );
@@ -88,6 +96,61 @@ bool LoadAudioFile( const std::string& file, AudioData& out, std::string& err )
 	Rel( mt );
 	Rel( rd );
 	if( SUCCEEDED( co ) ) CoUninitialize();
+#else
+	//Linux: miniaudio (wav, mp3, flac), else ffmpeg if installed (aiff, m4a, aac, wma ...)
+	bool ok      = false;
+	out          = AudioData();
+	out.file     = file;
+	const std::string path = LsPath( file.c_str() );
+	{
+		ma_decoder_config cfg = ma_decoder_config_init( ma_format_s16, 0, 0 );
+		ma_decoder dec;
+		if( ma_decoder_init_file( path.c_str(), &cfg, &dec ) == MA_SUCCESS )
+		{
+			out.rate = (int)dec.outputSampleRate;
+			out.ch   = (int)dec.outputChannels;
+			std::vector< int16_t > buf( (size_t)4096 * std::max( 1, out.ch ) );
+			for( ;; )
+			{
+				ma_uint64 got = 0;
+				if( ma_decoder_read_pcm_frames( &dec, buf.data(), 4096, &got ) != MA_SUCCESS && got == 0 ) break;
+				if( got == 0 ) break;
+				out.pcm.insert( out.pcm.end(), buf.begin(), buf.begin() + (size_t)got * out.ch );
+				if( out.pcm.size() > (size_t)out.rate * out.ch * 60 * 120 ) break;//2 hours
+			}
+			ma_decoder_uninit( &dec );
+			ok = !out.pcm.empty() && out.rate > 0 && out.ch > 0;
+		}
+	}
+	if( !ok )
+	{
+		const std::string ff = LsFindProgram( "ffmpeg" );
+		if( ff.empty() ) err = "format not supported (install ffmpeg for aiff / m4a / wma)";
+		else
+		{
+			std::string q = "'";
+			for( char c : path ) q += c == '\'' ? std::string( "'\\''" ) : std::string( 1, c );
+			q += "'";
+			out.rate = 48000;
+			out.ch   = 2;
+			out.pcm.clear();
+			if( FILE* p = popen( ( "ffmpeg -v error -nostdin -i " + q + " -vn -f s16le -acodec pcm_s16le -ac 2 -ar 48000 - 2>/dev/null" ).c_str(), "r" ) )
+			{
+				std::vector< int16_t > buf( 8192 );
+				size_t n;
+				while( ( n = fread( buf.data(), 2, buf.size(), p ) ) > 0 )
+				{
+					out.pcm.insert( out.pcm.end(), buf.begin(), buf.begin() + n );
+					if( out.pcm.size() > (size_t)48000 * 2 * 60 * 120 ) break;
+				}
+				pclose( p );
+			}
+			out.pcm.resize( out.pcm.size() / 2 * 2 );
+			ok = !out.pcm.empty();
+			if( !ok ) err = "cannot open the file";
+		}
+	}
+#endif
 	if( !ok ) return false;
 	const size_t frames = out.pcm.size() / out.ch;
 	out.peaks.resize( ( frames + out.peakStep - 1 ) / out.peakStep );
@@ -117,6 +180,7 @@ void AudioPlayer::Play( double sec )
 	rate_     = data_->rate;
 	th_       = std::thread( [ this, sec ] { Loop( sec ); } );
 }
+#ifdef _WIN32
 void AudioPlayer::Stop()
 {
 	run_ = false;
@@ -196,6 +260,73 @@ void AudioPlayer::Loop( double sec )
 	waveOutClose( w );
 	CloseHandle( ev );
 }
+
+#else
+void AudioPlayer::Stop()
+{
+	run_ = false;
+	if( th_.joinable() ) th_.join();
+}
+double AudioPlayer::Position() const
+{
+	if( !run_ ) return startSec_;
+	return startSec_ + (double)played_ / std::max( 1, rate_ );
+}
+namespace
+{
+struct PlayState
+{
+	std::shared_ptr< const AudioData > d;
+	int ch          = 2;
+	long long cur   = 0;
+	std::atomic< float >* gain = nullptr;
+	std::atomic< long long >* played = nullptr;
+};
+}//namespace
+static void PlayCb( ma_device* dev, void* outp, const void*, ma_uint32 frames )
+{
+	PlayState* st     = (PlayState*)dev->pUserData;
+	int16_t* o        = (int16_t*)outp;
+	const AudioData& d = *st->d;
+	const float g     = *st->gain;
+	for( ma_uint32 k = 0; k < frames; ++k, ++st->cur )
+		for( int c = 0; c < st->ch; ++c )
+		{
+			int v = 0;
+			if( st->cur >= 0 && (size_t)st->cur * d.ch + c < d.pcm.size() ) v = (int)lroundf( d.pcm[ (size_t)st->cur * d.ch + std::min( c, d.ch - 1 ) ] * g );
+			o[ k * st->ch + c ] = (int16_t)Clamp( v, -32768, 32767 );
+		}
+	*st->played += frames;
+}
+void AudioPlayer::Loop( double sec )
+{
+	PlayState st;
+	st.d      = data_;
+	st.ch     = std::min( 2, st.d->ch );
+	st.cur    = (long long)llround( sec * st.d->rate );//frame in the file (negative = silence)
+	st.gain   = &gain_;
+	st.played = &played_;
+	ma_device_config cfg  = ma_device_config_init( ma_device_type_playback );
+	cfg.playback.format   = ma_format_s16;
+	cfg.playback.channels = (ma_uint32)st.ch;
+	cfg.sampleRate        = (ma_uint32)st.d->rate;
+	cfg.dataCallback      = PlayCb;
+	cfg.pUserData         = &st;
+	cfg.periodSizeInMilliseconds = 10;
+	ma_device dev;
+	if( ma_device_init( nullptr, &cfg, &dev ) != MA_SUCCESS || ma_device_start( &dev ) != MA_SUCCESS )
+	{
+		error = "no audio output";
+		run_  = false;
+		return;
+	}
+	dev_ = &dev;
+	while( run_ ) Sleep( 10 );
+	ma_device_uninit( &dev );
+	dev_ = nullptr;
+}
+
+#endif
 
 //================================================================ LTC
 void LtcDecoder::Reset( int r )
@@ -337,6 +468,7 @@ void LtcEncode( int h, int m, int s, int f, int fps, int rate, int frames, float
 	}
 }
 
+#ifdef _WIN32
 std::vector< std::string > LtcInput::Devices()
 {
 	std::vector< std::string > v;
@@ -348,6 +480,20 @@ std::vector< std::string > LtcInput::Devices()
 	}
 	return v;
 }
+#else
+std::vector< std::string > LtcInput::Devices()
+{
+	std::vector< std::string > v;
+	ma_context ctx;
+	if( ma_context_init( nullptr, 0, nullptr, &ctx ) != MA_SUCCESS ) return v;
+	ma_device_info* cap = nullptr;
+	ma_uint32 n         = 0;
+	if( ma_context_get_devices( &ctx, nullptr, nullptr, &cap, &n ) == MA_SUCCESS )
+		for( ma_uint32 i = 0; i < n; ++i ) v.push_back( cap[ i ].name );
+	ma_context_uninit( &ctx );
+	return v;
+}
+#endif
 bool LtcInput::Start( const std::string& device, int channel )
 {
 	Stop();
@@ -388,6 +534,7 @@ bool LtcInput::Get( double& sec, int& fps, double& at ) const
 	at  = at_;
 	return true;
 }
+#ifdef _WIN32
 void LtcInput::Loop( int devIdx )
 {
 	const int rate = 48000, ch = 2;
@@ -451,4 +598,78 @@ void LtcInput::Loop( int devIdx )
 	waveInClose( w );
 	CloseHandle( ev );
 }
+#else
+namespace
+{
+struct LtcState
+{
+	LtcInput* self = nullptr;
+	LtcDecoder dec;
+	std::vector< float > x;
+	int chan = 0;
+	std::atomic< float >* level = nullptr;
+	std::mutex* mx = nullptr;
+	double *sec = nullptr, *at = nullptr;
+	int* fps = nullptr;
+};
+}//namespace
+static void LtcCb( ma_device* dev, void*, const void* inp, ma_uint32 frames )
+{
+	LtcState* st   = (LtcState*)dev->pUserData;
+	const float* s = (const float*)inp;
+	const int ch   = (int)dev->capture.channels;
+	if( st->x.size() < frames ) st->x.resize( frames );
+	float pk = 0;
+	for( ma_uint32 k = 0; k < frames; ++k )
+	{
+		st->x[ k ] = s[ k * ch + Clamp( st->chan, 0, ch - 1 ) ];
+		pk         = std::max( pk, fabsf( st->x[ k ] ) );
+	}
+	*st->level = std::max( pk, *st->level * 0.8f );
+	if( st->dec.Feed( st->x.data(), (int)frames ) > 0 )
+	{
+		std::lock_guard< std::mutex > l( *st->mx );
+		*st->sec = st->dec.Seconds();
+		*st->fps = st->dec.fps;
+		*st->at  = Now();
+	}
+}
+void LtcInput::Loop( int devIdx )
+{
+	const int rate = 48000;
+	ma_context ctx;
+	if( ma_context_init( nullptr, 0, nullptr, &ctx ) != MA_SUCCESS ) { error = "cannot open the audio input"; run_ = false; return; }
+	ma_device_info* cap = nullptr;
+	ma_uint32 n         = 0;
+	ma_context_get_devices( &ctx, nullptr, nullptr, &cap, &n );
+	LtcState st;
+	st.self  = this;
+	st.chan  = chan_;
+	st.level = &level_;
+	st.mx    = &mx_;
+	st.sec   = &sec_;
+	st.at    = &at_;
+	st.fps   = &fps_;
+	st.dec.Reset( rate );
+	ma_device_config cfg = ma_device_config_init( ma_device_type_capture );
+	cfg.capture.format   = ma_format_f32;
+	cfg.capture.channels = 2;
+	cfg.capture.pDeviceID = devIdx >= 0 && (ma_uint32)devIdx < n ? &cap[ devIdx ].id : nullptr;
+	cfg.sampleRate       = rate;
+	cfg.dataCallback     = LtcCb;
+	cfg.pUserData        = &st;
+	cfg.periodSizeInMilliseconds = 10;
+	ma_device dev;
+	if( ma_device_init( &ctx, &cfg, &dev ) != MA_SUCCESS || ma_device_start( &dev ) != MA_SUCCESS )
+	{
+		error = "cannot open the audio input";
+		ma_context_uninit( &ctx );
+		run_ = false;
+		return;
+	}
+	while( run_ ) Sleep( 20 );
+	ma_device_uninit( &dev );
+	ma_context_uninit( &ctx );
+}
+#endif
 }//namespace ls

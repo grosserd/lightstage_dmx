@@ -1,9 +1,14 @@
 // bottom panel tabs (DMX, MIDI, Output, Stage, Snapshots) and the fixture library dialog
 #include "app.h"
+#include "api.h"
 #include "imgui.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 
 namespace ls
 {
@@ -464,6 +469,7 @@ void App::TabOutput()
 	ImGui::Text( "Status: %s", io.enttecOpen ? ( L( "verbunden, " ) + std::to_string( io.enttecSent.load() ) + L( " Frames" ) ).c_str() : ( st.empty() ? L( "aus" ) : st.c_str() ) );
 	ImGui::TextDisabled( L( "Das Interface gibt ein Universe aus (Label 6, 512 Kanäle, ca. 40 Hz)." ) );
 	TabBridge();
+	TabApi();
 	ImGui::EndChild();
 	if( changed )
 	{
@@ -531,6 +537,124 @@ void App::TabBridge()
 		const std::string url = "http://127.0.0.1:" + std::to_string( bridgeHttpPort ) + "/";
 		ShellExecuteA( nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL );
 	}
+}
+
+//---------------------------------------------------------------- 2.3 AI / remote control API (api.h, websrv.h)
+void App::TabApi()
+{
+	ImGui::Separator();
+	ImGui::TextUnformatted( L( "KI-/Fernsteuerungs-API" ) );
+	if( ImGui::Checkbox( L( "API aktiv##api" ), &apiOn ) )
+	{
+		SaveSettings();
+		ApiListenerUpdate();
+	}
+	ImGui::SetItemTooltip( L( "KI-Programme (Claude über MCP) und Skripte auf diesem Rechner dürfen LightStage steuern. Nur mit Token, nicht aus dem Netzwerk." ) );
+	ImGui::SameLine();
+	ImGui::SetNextItemWidth( 110 * ui );
+	if( ImGui::InputInt( L( "Port##api" ), &apiPort, 0 ) )
+	{
+		apiPort = Clamp( apiPort, 1024, 65535 );
+		SaveSettings();
+	}
+	if( apiOn )
+	{
+		if( web.Ready() ) ImGui::TextColored( ImVec4( 0.4f, 1, 0.5f, 1 ), L( "Läuft auf http://127.0.0.1:%d   Anfragen %llu" ), web.Port(), (unsigned long long)web.requests );
+		else ImGui::TextColored( ImVec4( 1, 0.55f, 0.3f, 1 ), "%s", web.error.empty() ? L( "startet..." ) : web.error.c_str() );
+		if( ImGui::Button( L( "Token kopieren" ) ) )
+		{
+			ImGui::SetClipboardText( apiToken.c_str() );
+			SetStatus( L( "Token in die Zwischenablage kopiert" ) );
+		}
+		ImGui::SetItemTooltip( L( "Das Token gehört in die Einstellungen des KI-Programms (MCP-Server). Wer es hat, kann LightStage steuern." ) );
+		ImGui::SameLine();
+		if( ImGui::Button( L( "Neues Token" ) ) )
+		{
+			apiToken = ApiNewToken();
+			web.SetToken( apiToken );
+			SaveSettings();
+			SetStatus( L( "Neues Token: verbundene KI-Programme brauchen es neu" ) );
+		}
+		ImGui::SameLine();
+		if( ImGui::Checkbox( L( "KI darf live schalten" ), &apiLive ) ) SaveSettings();
+		ImGui::SetItemTooltip( L( "Erlaubt Befehle, die sofort auf der Bühne sichtbar werden (Cue GO, Snapshot starten, Blackout). Den Aufbau ändern geht immer." ) );
+		ImGui::SameLine();
+		if( ImGui::Checkbox( L( "KI darf speichern" ), &apiSave ) ) SaveSettings();
+		ImGui::SetItemTooltip( L( "Speichern in die geöffnete Datei oder unter neuem Namen im selben Ordner. Vorher wird die alte Datei nach _ki_backup kopiert; fremde Dateien werden nie überschrieben." ) );
+		if( !apiLog.empty() )
+		{
+			ImGui::BeginChild( "##apilog", ImVec2( 0, 90 * ui ), ImGuiChildFlags_Borders );
+			ImGui::PushFont( fontMono );
+			for( auto it = apiLog.rbegin(); it != apiLog.rend(); ++it ) ImGui::TextUnformatted( it->c_str() );
+			ImGui::PopFont();
+			ImGui::EndChild();
+		}
+	}
+}
+
+//Help > Connect AI: the lines for Claude Code / Claude Desktop / other MCP clients, ready to copy
+void App::AiWindow()
+{
+	if( !aiWin_ ) return;
+	ImGui::SetNextWindowSize( ImVec2( 760 * ui, 0 ), ImGuiCond_Appearing );
+	if( !ImGui::Begin( L( "KI verbinden" ), &aiWin_, ImGuiWindowFlags_AlwaysAutoResize ) )
+	{
+		ImGui::End();
+		return;
+	}
+	ImGui::PushTextWrapPos( 740 * ui );
+	ImGui::TextUnformatted( L( "Eine KI wie Claude kann LightStage über MCP steuern: Lampen patchen, Traversen bauen, Looks und Cues anlegen, ein Bild der 3D-Ansicht ansehen und speichern. Sie kommt nur an die Befehle, die LightStage anbietet - nicht an Dateien oder den Programmcode. Jede Änderung ist ein Schritt in Bearbeiten > Rückgängig." ) );
+	ImGui::Spacing();
+	//1. API on
+	ImGui::TextUnformatted( L( "1. API einschalten" ) );
+	if( apiOn && web.Ready() ) ImGui::TextColored( ImVec4( 0.4f, 1, 0.5f, 1 ), L( "Läuft auf http://127.0.0.1:%d" ), web.Port() );
+	else if( ImGui::Button( L( "API jetzt einschalten" ) ) )
+	{
+		apiOn = true;
+		SaveSettings();
+		ApiListenerUpdate();
+	}
+	if( ImGui::Checkbox( L( "KI darf live schalten" ), &apiLive ) ) SaveSettings();
+	ImGui::SameLine();
+	if( ImGui::Checkbox( L( "KI darf speichern" ), &apiSave ) ) SaveSettings();
+	ImGui::Spacing();
+	//2. client
+#ifdef _WIN32
+	const std::string exe = exeDir + "\\lightstage-mcp.exe";
+#else
+	const std::string exe = exeDir + "/lightstage-mcp";
+#endif
+	std::string jsonPath;
+	for( char c : exe ) jsonPath += c == '\\' ? std::string( "\\\\" ) : std::string( 1, c );
+	const std::string code = "claude mcp add lightstage -- \"" + exe + "\"";
+	const std::string desk = "\"lightstage\": { \"command\": \"" + jsonPath + "\" }";
+	auto copyRow = [ & ]( const char* id, const std::string& text ) {
+		ImGui::PushID( id );
+		ImGui::PushFont( fontMono );
+		ImGui::TextUnformatted( text.c_str() );
+		ImGui::PopFont();
+		ImGui::SameLine();
+		if( ImGui::SmallButton( L( "Kopieren" ) ) )
+		{
+			ImGui::SetClipboardText( text.c_str() );
+			SetStatus( L( "In die Zwischenablage kopiert" ) );
+		}
+		ImGui::PopID();
+	};
+	ImGui::TextUnformatted( L( "2. Im KI-Programm eintragen" ) );
+	ImGui::TextDisabled( L( "Claude Code (Eingabeaufforderung):" ) );
+	copyRow( "cc", code );
+	ImGui::TextDisabled( L( "Claude Desktop: Einstellungen > Entwickler > Konfiguration bearbeiten, unter \"mcpServers\" einfügen, dann Claude neu starten:" ) );
+	copyRow( "cd", desk );
+	ImGui::TextDisabled( L( "Andere MCP-Programme: diesen Befehl als stdio-Server eintragen:" ) );
+	copyRow( "ex", exe );
+	if( GetFileAttributesW( Widen( exe ).c_str() ) == INVALID_FILE_ATTRIBUTES ) ImGui::TextColored( ImVec4( 1, 0.55f, 0.3f, 1 ), L( "lightstage-mcp.exe fehlt neben LightStage.exe" ) );
+	ImGui::Spacing();
+	ImGui::TextUnformatted( L( "3. Loslegen" ) );
+	ImGui::TextDisabled( L( "Zum Beispiel: \"Bau mir in LightStage eine Clubbühne mit zwei Traversen, 8 Moving Heads und 6 PARs, lege drei Looks als Cues an und zeig mir ein Bild.\"" ) );
+	ImGui::TextDisabled( L( "Den Token liest lightstage-mcp selbst aus settings.json. Neues Token = KI-Programm neu starten." ) );
+	ImGui::PopTextWrapPos();
+	ImGui::End();
 }
 
 //---------------------------------------------------------------- Ableton device tables (BRIDGE_PROTOKOLL 2.6 / 2.7)
@@ -1510,15 +1634,7 @@ void App::TabSnapshots()
 	if( up > 0 ) { std::swap( show.snapshots[ up ], show.snapshots[ up - 1 ] ); show.dirty = true; }
 	if( del >= 0 )
 	{
-		show.snapshots.erase( show.snapshots.begin() + del );
-		//MIDI mappings point to the index
-		for( auto it = show.midi.begin(); it != show.midi.end(); )
-		{
-			if( it->target == MidiTarget::Snapshot && it->snapshot == del ) { it = show.midi.erase( it ); continue; }
-			if( it->target == MidiTarget::Snapshot && it->snapshot > del ) --it->snapshot;
-			++it;
-		}
-		show.dirty = true;
+		show.RemoveSnapshot( del );
 	}
 }
 

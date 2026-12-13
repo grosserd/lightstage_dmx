@@ -1,5 +1,9 @@
 #include "fixture_editor.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 #include <ctime>
 
 namespace ls

@@ -4,7 +4,11 @@
 #include <mutex>
 #include <unordered_map>
 #define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 namespace ls
 {
 int gLang = kLangEn;

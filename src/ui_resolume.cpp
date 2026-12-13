@@ -3,8 +3,12 @@
 #include "imgui.h"
 #include <algorithm>
 #include <cstring>
+#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 
 namespace ls
 {

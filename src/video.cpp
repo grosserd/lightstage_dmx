@@ -1,11 +1,16 @@
 #include "video.h"
 #include "show.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#else
+#include "platform/win32_compat.h"
+#include <dlfcn.h>
+#endif
 #include <atomic>
 #include <mutex>
 #include <set>
@@ -13,11 +18,13 @@
 
 namespace ls
 {
+#ifdef _WIN32
 template< class T > static void Rel( T*& p )
 {
 	if( p ) p->Release();
 	p = nullptr;
 }
+#endif
 static V3 AvgColor( const uint8_t* px, int w, int h, bool bgra )
 {
 	double r = 0, g = 0, b = 0;
@@ -170,6 +177,7 @@ protected:
 	uint64_t serial_ = 0;
 };
 
+#ifdef _WIN32
 //================================================================ Media Foundation video file
 static void EnsureMf()
 {
@@ -536,6 +544,194 @@ double VideoFileSeconds( const std::string& path )
 	return sec;
 }
 
+#else
+//================================================================ Linux: video files + export through ffmpeg
+static std::string ShQuote( const std::string& s )
+{
+	std::string r = "'";
+	for( char c : s ) r += c == '\'' ? std::string( "'\\''" ) : std::string( 1, c );
+	return r + "'";
+}
+static bool HaveFfmpeg()
+{
+	static const bool have = !LsFindProgram( "ffmpeg" ).empty();
+	return have;
+}
+//one line of output of a command
+static std::string RunLine( const std::string& cmd )
+{
+	std::string out;
+	if( FILE* p = popen( cmd.c_str(), "r" ) )
+	{
+		char b[ 512 ];
+		while( fgets( b, sizeof( b ), p ) ) out += b;
+		pclose( p );
+	}
+	while( !out.empty() && ( out.back() == '\n' || out.back() == '\r' || out.back() == ' ' ) ) out.pop_back();
+	return out;
+}
+//H.264 when ffmpeg has libx264, else MPEG-4 part 2 (plays everywhere, larger)
+static const char* VideoCodecArgs()
+{
+	static const std::string args = RunLine( "ffmpeg -hide_banner -encoders 2>/dev/null | grep -c libx264" ) != "0" ? "-c:v libx264 -preset veryfast -pix_fmt yuv420p" : "-c:v mpeg4 -q:v 3 -pix_fmt yuv420p";
+	return args.c_str();
+}
+
+class FfVideo : public ThreadedSource
+{
+public:
+	FfVideo( const std::string& path, bool loop ) : path_( LsPath( path.c_str() ) ), loop_( loop )
+	{
+		status_ = L( "öffne " ) + FileName( path );
+		th_     = std::thread( [ this ] { Run(); } );
+	}
+	~FfVideo() override { StopThread(); }
+
+private:
+	void Run()
+	{
+		if( !HaveFfmpeg() )
+		{
+			failed_ = true;
+			SetStatus( "ffmpeg fehlt (sudo apt install ffmpeg)" );
+			return;
+		}
+		//size + frame rate of the first video stream
+		const std::string info = RunLine( "ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate -of csv=p=0 " + ShQuote( path_ ) + " 2>/dev/null" );
+		int w = 0, h = 0, fn = 0, fd = 1;
+		if( sscanf( info.c_str(), "%d,%d,%d/%d", &w, &h, &fn, &fd ) < 2 || w <= 0 || h <= 0 )
+		{
+			failed_ = true;
+			SetStatus( L( "Datei nicht lesbar: " ) + FileName( path_ ) );
+			return;
+		}
+		const double fps = fn > 0 && fd > 0 ? (double)fn / fd : 30.0;
+		char buf[ 160 ];
+		snprintf( buf, sizeof( buf ), "%s  %d x %d  %.2f fps", FileName( path_ ).c_str(), w, h, fps );
+		SetStatus( buf );
+		std::vector< uint8_t > work;
+		while( !stop_ )
+		{
+			FILE* p = popen( ( "ffmpeg -v error -nostdin -i " + ShQuote( path_ ) + " -an -f rawvideo -pix_fmt rgba - 2>/dev/null" ).c_str(), "r" );
+			if( !p ) { failed_ = true; SetStatus( L( "Lesefehler in " ) + FileName( path_ ) ); return; }
+			const size_t n = (size_t)w * h * 4;
+			const double t0 = Now();
+			long long f     = 0;
+			bool any        = false;
+			while( !stop_ )
+			{
+				work.resize( n );
+				if( fread( work.data(), 1, n, p ) != n ) break;
+				any = true;
+				const double due = t0 + f / fps;
+				while( !stop_ && Now() < due - 0.001 ) Sleep( 1 );
+				Publish( work, w, h, false );
+				++f;
+			}
+			pclose( p );
+			if( stop_ ) break;
+			if( !any )
+			{
+				failed_ = true;
+				SetStatus( L( "Kein Video oder Codec nicht unterstützt (H.264/HEVC/MPEG-4/WMV gehen; HAP/DXV/ProRes nicht)" ) );
+				return;
+			}
+			if( !loop_ )
+			{
+				SetStatus( FileName( path_ ) + L( "  (Ende)" ) );
+				while( !stop_ ) Sleep( 20 );
+				break;
+			}
+		}
+	}
+	std::string path_;
+	bool loop_;
+};
+std::unique_ptr< VideoSource > OpenVideoFile( const std::string& path, bool loop ) { return std::unique_ptr< VideoSource >( new FfVideo( path, loop ) ); }
+
+bool WriteTestVideo( std::string& path, int w, int h, int frames )
+{
+	if( !HaveFfmpeg() ) return false;
+	const std::string file = path + ".mp4";
+	DeleteFileW( Widen( file ).c_str() );
+	char cmd[ 256 ];
+	snprintf( cmd, sizeof( cmd ), "ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s %dx%d -r 30 -i - %s -b:v 3M ", w, h, VideoCodecArgs() );
+	FILE* p = popen( ( cmd + ShQuote( LsPath( file.c_str() ) ) + " 2>/dev/null" ).c_str(), "w" );
+	if( !p ) return false;
+	std::vector< uint8_t > px( (size_t)w * h * 4 );
+	for( int f = 0; f < frames; ++f )
+	{
+		int bx = ( f * 8 ) % std::max( 1, w - 16 );
+		for( int y = 0; y < h; ++y )
+			for( int x = 0; x < w; ++x )
+			{
+				uint8_t* q = &px[ ( (size_t)y * w + x ) * 4 ];
+				bool top   = y < h / 2;
+				bool bar   = x >= bx && x < bx + 16 && y > h * 3 / 8 && y < h * 5 / 8;
+				q[ 0 ]     = bar ? 255 : ( top ? 235 : 20 );//R
+				q[ 1 ]     = bar ? 255 : 20;                //G
+				q[ 2 ]     = bar ? 255 : ( top ? 20 : 235 );//B
+				q[ 3 ]     = 255;
+			}
+		fwrite( px.data(), 1, px.size(), p );
+	}
+	const bool ok = pclose( p ) == 0 && GetFileAttributesW( Widen( file ).c_str() ) != INVALID_FILE_ATTRIBUTES;
+	if( ok ) path = file;
+	else Log( "test video %s: ffmpeg failed", file.c_str() );
+	return ok;
+}
+
+//================================================================ video export writer (ffmpeg process, frames through a pipe)
+VideoWriter::~VideoWriter()
+{
+	if( wr_ ) Close();
+}
+bool VideoWriter::Open( const std::string& path, int w, int h, int fps, int kbps, std::string* err )
+{
+	w_      = w & ~1;
+	h_      = h & ~1;
+	fps_    = std::max( 1, fps );
+	frames_ = 0;
+	if( !HaveFfmpeg() )
+	{
+		if( err ) *err = "ffmpeg fehlt (sudo apt install ffmpeg)";
+		return false;
+	}
+	DeleteFileW( Widen( path ).c_str() );
+	char cmd[ 256 ];
+	snprintf( cmd, sizeof( cmd ), "ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s %dx%d -r %d -i - %s -b:v %dk -movflags +faststart ", w_, h_, fps_, VideoCodecArgs(), std::max( 500, kbps ) );
+	FILE* p = popen( ( cmd + ShQuote( LsPath( path.c_str() ) ) + " 2>/dev/null" ).c_str(), "w" );
+	if( !p )
+	{
+		if( err ) *err = "ffmpeg konnte nicht gestartet werden";
+		return false;
+	}
+	wr_ = p;
+	return true;
+}
+bool VideoWriter::Write( const uint8_t* rgba )
+{
+	FILE* p = (FILE*)wr_;
+	if( !p ) return false;
+	const size_t n = (size_t)w_ * h_ * 4;
+	if( fwrite( rgba, 1, n, p ) != n ) return false;
+	++frames_;
+	return true;
+}
+bool VideoWriter::Close()
+{
+	FILE* p = (FILE*)wr_;
+	if( !p ) return false;
+	wr_ = nullptr;
+	return pclose( p ) == 0;
+}
+double VideoFileSeconds( const std::string& path )
+{
+	if( !HaveFfmpeg() ) return 0;
+	return atof( RunLine( "ffprobe -v error -show_entries format=duration -of csv=p=0 " + ShQuote( LsPath( path.c_str() ) ) + " 2>/dev/null" ).c_str() );
+}
+
+#endif
 //================================================================ NDI (runtime loaded, minimal ABI of the NDI SDK)
 namespace
 {
@@ -607,6 +803,7 @@ static std::atomic< bool > g_ndiLoaded{ false };
 
 static bool FileExists( const std::string& p ) { return GetFileAttributesW( Widen( p ).c_str() ) != INVALID_FILE_ATTRIBUTES; }
 
+#ifdef _WIN32
 static void LoadNdi( NdiApi& a )
 {
 	if( getenv( "LS_NO_NDI" ) ) return;
@@ -652,6 +849,42 @@ static void LoadNdi( NdiApi& a )
 	}
 	Log( "NDI runtime not found (install NDI Tools / NDI Runtime)" );
 }
+#else
+static void LoadNdi( NdiApi& a )
+{
+	if( getenv( "LS_NO_NDI" ) ) return;
+	//NDI SDK / runtime for Linux (libndi.so.6 / .5): next to the program, NDI_RUNTIME_DIR_*, or the library path
+	std::vector< std::string > cand;
+	for( const char* e : { "NDI_RUNTIME_DIR_V6", "NDI_RUNTIME_DIR_V5", "NDI_RUNTIME_DIR_V4" } )
+		if( const char* v = getenv( e ) )
+			for( const char* n : { "/libndi.so.6", "/libndi.so.5", "/libndi.so" } ) cand.push_back( v + std::string( n ) );
+	for( const char* n : { "/lib/libndi.so.6", "/lib/libndi.so.5", "/libndi.so.6", "/libndi.so.5" } ) cand.push_back( ExeDir() + n );
+	for( const char* n : { "libndi.so.6", "libndi.so.5", "libndi.so" } ) cand.push_back( n );
+	for( auto& p : cand )
+	{
+		if( p[ 0 ] == '/' && !FileExists( p ) ) continue;
+		void* m = dlopen( p.c_str(), RTLD_NOW | RTLD_LOCAL );
+		if( !m ) continue;
+		auto get = [ & ]( auto& fn, const char* name ) { fn = reinterpret_cast< std::remove_reference_t< decltype( fn ) > >( dlsym( m, name ) ); return fn != nullptr; };
+		bool all = get( a.initialize, "NDIlib_initialize" ) && get( a.findCreate, "NDIlib_find_create_v2" ) && get( a.findWait, "NDIlib_find_wait_for_sources" ) &&
+		           get( a.findSources, "NDIlib_find_get_current_sources" ) && get( a.recvCreate, "NDIlib_recv_create_v3" ) && get( a.recvDestroy, "NDIlib_recv_destroy" ) &&
+		           get( a.recvCapture, "NDIlib_recv_capture_v2" ) && get( a.recvFree, "NDIlib_recv_free_video_v2" ) && get( a.sendCreate, "NDIlib_send_create" ) &&
+		           get( a.sendDestroy, "NDIlib_send_destroy" ) && get( a.sendVideo, "NDIlib_send_send_video_v2" );
+		get( a.sendName, "NDIlib_send_get_source_name" );//optional
+		get( a.findDestroy, "NDIlib_find_destroy" );//optional
+		get( a.destroy, "NDIlib_destroy" );//optional
+		if( all && a.initialize() )
+		{
+			a.ok   = true;
+			a.path = p;
+			Log( "NDI runtime: %s", p.c_str() );
+			return;
+		}
+		dlclose( m );
+	}
+	Log( "NDI runtime not found (libndi.so.6 from the NDI SDK for Linux)" );
+}
+#endif
 static NdiApi& Ndi()
 {
 	static NdiApi* a = [] {

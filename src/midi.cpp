@@ -1,10 +1,18 @@
 #include "midi.h"
 #include "params.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include "platform/win32_compat.h"
+#include <alsa/asoundlib.h>
+#include <functional>
+#include <poll.h>
+#endif
 
 namespace ls
 {
+#ifdef _WIN32
 static void CALLBACK MidiProc( HMIDIIN, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR )
 {
 	if( msg != MIM_DATA ) return;
@@ -60,6 +68,136 @@ void MidiIn::Close()
 	std::lock_guard< std::mutex > l( lock_ );
 	queue_.clear();
 }
+
+#else
+//---- Linux: ALSA sequencer. One client "LightStage" with an input port; every readable port of the system
+//(USB MIDI, virtual ports of other programs) is connected to it, a thread turns the events into raw short messages.
+struct AlsaIn
+{
+	snd_seq_t* seq = nullptr;
+	int port       = -1;
+	std::thread th;
+	std::atomic< bool > run{ false };
+	std::map< int, int > src;//client*256+port -> device index
+	int virtualDev = -1;     //connections made by others to our port
+};
+static std::string PortName( snd_seq_t* seq, int client, int port )
+{
+	snd_seq_client_info_t* ci;
+	snd_seq_port_info_t* pi;
+	snd_seq_client_info_alloca( &ci );
+	snd_seq_port_info_alloca( &pi );
+	std::string cn, pn;
+	if( snd_seq_get_any_client_info( seq, client, ci ) == 0 ) cn = snd_seq_client_info_get_name( ci );
+	if( snd_seq_get_any_port_info( seq, client, port, pi ) == 0 ) pn = snd_seq_port_info_get_name( pi );
+	if( pn.empty() ) return cn;
+	if( cn.empty() || pn.rfind( cn, 0 ) == 0 ) return pn;
+	return cn + ": " + pn;
+}
+//all ports with the given capability (other clients, not the system client)
+static void ForPorts( snd_seq_t* seq, unsigned caps, const std::function< void( int, int, const std::string& ) >& f )
+{
+	snd_seq_client_info_t* ci;
+	snd_seq_port_info_t* pi;
+	snd_seq_client_info_alloca( &ci );
+	snd_seq_port_info_alloca( &pi );
+	const int self = snd_seq_client_id( seq );
+	snd_seq_client_info_set_client( ci, -1 );
+	while( snd_seq_query_next_client( seq, ci ) >= 0 )
+	{
+		const int c = snd_seq_client_info_get_client( ci );
+		if( c == SND_SEQ_CLIENT_SYSTEM || c == self ) continue;
+		snd_seq_port_info_set_client( pi, c );
+		snd_seq_port_info_set_port( pi, -1 );
+		while( snd_seq_query_next_port( seq, pi ) >= 0 )
+		{
+			const unsigned cap = snd_seq_port_info_get_capability( pi );
+			if( ( cap & caps ) != caps || ( cap & SND_SEQ_PORT_CAP_NO_EXPORT ) ) continue;
+			if( !( snd_seq_port_info_get_type( pi ) & ( SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION | SND_SEQ_PORT_TYPE_SOFTWARE | SND_SEQ_PORT_TYPE_SYNTHESIZER ) ) ) continue;
+			const int p = snd_seq_port_info_get_port( pi );
+			f( c, p, PortName( seq, c, p ) );
+		}
+	}
+}
+static void AlsaLoop( MidiIn* self, AlsaIn* a )
+{
+	snd_midi_event_t* dec = nullptr;
+	snd_midi_event_new( 64, &dec );
+	snd_midi_event_no_status( dec, 1 );//every message with its status byte
+	std::vector< pollfd > fds( (size_t)std::max( 1, snd_seq_poll_descriptors_count( a->seq, POLLIN ) ) );
+	while( a->run )
+	{
+		snd_seq_poll_descriptors( a->seq, fds.data(), (unsigned)fds.size(), POLLIN );
+		if( poll( fds.data(), fds.size(), 100 ) <= 0 ) continue;
+		snd_seq_event_t* ev = nullptr;
+		while( a->run && snd_seq_event_input( a->seq, &ev ) >= 0 && ev )
+		{
+			if( ev->type == SND_SEQ_EVENT_SYSEX || ev->type == SND_SEQ_EVENT_PORT_SUBSCRIBED || ev->type == SND_SEQ_EVENT_PORT_UNSUBSCRIBED ) continue;
+			unsigned char b[ 8 ] = {};
+			snd_midi_event_reset_decode( dec );
+			const long n = snd_midi_event_decode( dec, b, sizeof( b ), ev );
+			if( n <= 0 || n > 3 || b[ 0 ] < 0x80 ) continue;
+			const uint32_t msg = b[ 0 ] | ( n > 1 ? b[ 1 ] << 8 : 0 ) | ( n > 2 ? b[ 2 ] << 16 : 0 );
+			auto it       = a->src.find( ev->source.client * 256 + ev->source.port );
+			const int dev = it != a->src.end() ? it->second : a->virtualDev;
+			std::lock_guard< std::mutex > l( self->lock_ );
+			if( self->queue_.size() < 8192 ) self->queue_.push_back( { dev, msg, Now() } );
+			if( self->wake ) SetEvent( (HANDLE)self->wake );
+		}
+	}
+	snd_midi_event_free( dec );
+}
+
+void MidiIn::Open()
+{
+	Close();
+	AlsaIn* a = new AlsaIn;
+	if( snd_seq_open( &a->seq, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK ) < 0 )
+	{
+		Log( "midi in: ALSA sequencer not available" );
+		failed.push_back( "ALSA" );
+		delete a;
+		return;
+	}
+	snd_seq_set_client_name( a->seq, "LightStage" );
+	a->port = snd_seq_create_simple_port( a->seq, "LightStage In", SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE, SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION );
+	ForPorts( a->seq, SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ, [ & ]( int c, int p, const std::string& name ) {
+		if( snd_seq_connect_from( a->seq, a->port, c, p ) == 0 )
+		{
+			a->src[ c * 256 + p ] = (int)devices.size();
+			devices.push_back( name );
+			Log( "midi in: opened %s", name.c_str() );
+		}
+		else
+		{
+			failed.push_back( name );
+			Log( "midi in: cannot open %s", name.c_str() );
+		}
+	} );
+	a->virtualDev = (int)devices.size();
+	devices.push_back( "LightStage In (ALSA)" );//other programs can connect to this port
+	a->run = true;
+	a->th  = std::thread( AlsaLoop, this, a );
+	handles_.push_back( a );
+}
+void MidiIn::Close()
+{
+	for( void* h : handles_ )
+	{
+		AlsaIn* a = (AlsaIn*)h;
+		a->run    = false;
+		if( a->th.joinable() ) a->th.join();
+		snd_seq_close( a->seq );
+		delete a;
+	}
+	handles_.clear();
+	devices.clear();
+	failed.clear();
+	std::lock_guard< std::mutex > l( lock_ );
+	queue_.clear();
+}
+
+#endif
 
 void MidiIn::Poll( std::vector< MidiEvent >& out )
 {
@@ -170,6 +308,7 @@ void MidiIn::Poll( std::vector< MidiEvent >& out )
 	}
 }
 
+#ifdef _WIN32
 std::vector< std::string > MidiIn::OutputPorts()
 {
 	std::vector< std::string > r;
@@ -199,6 +338,52 @@ bool MidiIn::SendShort( const std::string& sub, uint8_t st, uint8_t d1, uint8_t 
 	}
 	return false;
 }
+
+#else
+std::vector< std::string > MidiIn::OutputPorts()
+{
+	std::vector< std::string > r;
+	snd_seq_t* seq = nullptr;
+	if( snd_seq_open( &seq, "default", SND_SEQ_OPEN_OUTPUT, 0 ) < 0 ) return r;
+	ForPorts( seq, SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE, [ & ]( int, int, const std::string& n ) { r.push_back( n ); } );
+	snd_seq_close( seq );
+	return r;
+}
+bool MidiIn::SendShort( const std::string& sub, uint8_t st, uint8_t d1, uint8_t d2 )
+{
+	snd_seq_t* seq = nullptr;
+	if( snd_seq_open( &seq, "default", SND_SEQ_OPEN_OUTPUT, 0 ) < 0 ) return false;
+	snd_seq_set_client_name( seq, "LightStage Out" );
+	int dc = -1, dp = -1;
+	ForPorts( seq, SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE, [ & ]( int c, int p, const std::string& n ) {
+		if( dc < 0 && ToLower( n ).find( ToLower( sub ) ) != std::string::npos ) { dc = c; dp = p; }
+	} );
+	bool ok = false;
+	if( dc >= 0 )
+	{
+		const int me = snd_seq_create_simple_port( seq, "out", SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ, SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION );
+		snd_midi_event_t* enc = nullptr;
+		snd_midi_event_new( 16, &enc );
+		unsigned char b[ 3 ] = { st, d1, d2 };
+		const int len        = ( st & 0xF0 ) == 0xC0 || ( st & 0xF0 ) == 0xD0 || st == 0xF1 || st == 0xF3 ? 2 : st >= 0xF8 ? 1 : 3;
+		snd_seq_event_t ev;
+		snd_seq_ev_clear( &ev );
+		if( snd_midi_event_encode( enc, b, len, &ev ) > 0 && ev.type != SND_SEQ_EVENT_NONE )
+		{
+			snd_seq_ev_set_source( &ev, me );
+			snd_seq_ev_set_dest( &ev, dc, dp );
+			snd_seq_ev_set_direct( &ev );
+			ok = snd_seq_event_output_direct( seq, &ev ) >= 0;
+			snd_seq_drain_output( seq );
+			Sleep( 5 );
+		}
+		snd_midi_event_free( enc );
+	}
+	snd_seq_close( seq );
+	return ok;
+}
+
+#endif
 
 bool MidiMatches( const MidiMap& m, const MidiEvent& e )
 {

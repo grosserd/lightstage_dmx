@@ -1,6 +1,11 @@
-#include <share.h>
 #include "common.h"
+#ifdef _WIN32
+#include <share.h>
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#include <unistd.h>
+#endif
 #include <chrono>
 #include <cstdarg>
 #include <filesystem>
@@ -72,6 +77,7 @@ V3 Kelvin( float k )
 	return m > 0 ? c / m : V3( 1, 1, 1 );
 }
 
+#ifdef _WIN32
 std::wstring Widen( const std::string& s )
 {
 	if( s.empty() )
@@ -99,6 +105,56 @@ std::string ExeDir()
 	size_t sl = p.find_last_of( L"\\/" );
 	return Narrow( sl == std::wstring::npos ? L"." : p.substr( 0, sl ) );
 }
+#else
+//Linux: wchar_t is UTF-32. Widen is only used for paths (and the window title): '\\' becomes '/'
+std::wstring Widen( const std::string& s )
+{
+	std::wstring w;
+	w.reserve( s.size() );
+	for( size_t i = 0; i < s.size(); )
+	{
+		uint32_t c = (uint8_t)s[ i ];
+		int n      = c < 0x80 ? 1 : ( c >> 5 ) == 6 ? 2 : ( c >> 4 ) == 14 ? 3 : ( c >> 3 ) == 30 ? 4 : 1;
+		if( n > 1 && i + n <= s.size() )
+		{
+			c &= ( 0x7F >> n );
+			for( int k = 1; k < n; ++k ) c = ( c << 6 ) | ( (uint8_t)s[ i + k ] & 0x3F );
+		}
+		else n = 1;
+		w.push_back( c == '\\' ? L'/' : (wchar_t)c );
+		i += n;
+	}
+	return w;
+}
+std::string Narrow( const std::wstring& w )
+{
+	std::string s;
+	s.reserve( w.size() );
+	for( wchar_t wc : w )
+	{
+		uint32_t c = (uint32_t)wc;
+		if( c < 0x80 ) s.push_back( (char)c );
+		else if( c < 0x800 ) { s.push_back( (char)( 0xC0 | ( c >> 6 ) ) ); s.push_back( (char)( 0x80 | ( c & 0x3F ) ) ); }
+		else if( c < 0x10000 ) { s.push_back( (char)( 0xE0 | ( c >> 12 ) ) ); s.push_back( (char)( 0x80 | ( ( c >> 6 ) & 0x3F ) ) ); s.push_back( (char)( 0x80 | ( c & 0x3F ) ) ); }
+		else { s.push_back( (char)( 0xF0 | ( c >> 18 ) ) ); s.push_back( (char)( 0x80 | ( ( c >> 12 ) & 0x3F ) ) ); s.push_back( (char)( 0x80 | ( ( c >> 6 ) & 0x3F ) ) ); s.push_back( (char)( 0x80 | ( c & 0x3F ) ) ); }
+	}
+	return s;
+}
+
+std::string ExeDir()
+{
+	//LS_EXE_DIR: run with the data of another folder (development); else the folder of the program file
+	if( const char* d = getenv( "LS_EXE_DIR" ) )
+		if( *d ) return d;
+	char buf[ 4096 ];
+	ssize_t n = readlink( "/proc/self/exe", buf, sizeof( buf ) - 1 );
+	if( n <= 0 ) return ".";
+	buf[ n ]      = 0;
+	std::string p( buf );
+	size_t sl = p.find_last_of( '/' );
+	return sl == std::string::npos ? "." : p.substr( 0, sl );
+}
+#endif
 
 bool ReadFile( const std::string& path, std::vector< uint8_t >& out )
 {
@@ -141,7 +197,15 @@ std::vector< std::string > ListFiles( const std::string& dir, const std::string&
 	auto take = [ & ]( const std::filesystem::directory_entry& e ) {
 		if( !e.is_regular_file( ec ) )
 			return;
+#ifdef _WIN32
 		std::string fn = Narrow( e.path().wstring() );
+#else
+		//same form as on Windows: the folder as given + '\\' + the relative path with '\\' (the callers cut and split it)
+		std::string rel = e.path().lexically_relative( p ).string();
+		for( char& c : rel )
+			if( c == '/' ) c = '\\';
+		std::string fn = dir + ( !dir.empty() && ( dir.back() == '\\' || dir.back() == '/' ) ? "" : "\\" ) + rel;
+#endif
 		if( ext.empty() || ToLower( fn ).size() >= ext.size() && ToLower( fn ).compare( fn.size() - ext.size(), ext.size(), ext ) == 0 )
 			r.push_back( fn );
 	};
@@ -183,7 +247,11 @@ void Log( const char* fmt, ... )
 	std::lock_guard< std::mutex > lk( g_logMutex );
 	static FILE* f = nullptr;
 	if( !f )
+#ifdef _WIN32
 		f = _wfsopen( Widen( ExeDir() + "\\lightstage.log" ).c_str(), L"w", _SH_DENYWR );//others may read while it runs
+#else
+		f = _wfopen( Widen( ExeDir() + "/lightstage.log" ).c_str(), L"w" );
+#endif
 	if( f )
 	{
 		fprintf( f, "%s\n", buf );

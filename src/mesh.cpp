@@ -4,9 +4,13 @@
 #include "../third_party/stb_image.h"
 #include <filesystem>
 #include <map>
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
 #pragma comment( lib, "windowscodecs.lib" )
+#else
+#include "platform/win32_compat.h"
+#endif
 
 namespace ls
 {
@@ -25,6 +29,7 @@ int MeshData::Textured() const
 	return n;
 }
 
+#ifdef _WIN32
 //Windows Imaging Component: TIF/TIFF, BMP variants, ICO, JPEG-XR, DDS (Win10+), HEIC/WEBP when the codec is installed
 static bool DecodeWic( const uint8_t* data, size_t size, int& w, int& h, std::vector< uint8_t >& rgba )
 {
@@ -61,6 +66,120 @@ static bool DecodeWic( const uint8_t* data, size_t size, int& w, int& h, std::ve
 	if( SUCCEEDED( co ) ) CoUninitialize();
 	return ok;
 }
+#else
+//Linux: no system image codec. PNG / JPEG / BMP come from stb_image; here a baseline TIFF reader for model textures:
+//8 bit gray / RGB / RGBA, strips, uncompressed, LZW (with horizontal predictor) or PackBits
+static bool DecodeWic( const uint8_t* d, size_t size, int& w, int& h, std::vector< uint8_t >& rgba )
+{
+	if( size < 8 || !( ( d[ 0 ] == 'I' && d[ 1 ] == 'I' ) || ( d[ 0 ] == 'M' && d[ 1 ] == 'M' ) ) ) return false;
+	const bool le = d[ 0 ] == 'I';
+	auto u16 = [ & ]( size_t o ) -> uint32_t { return o + 2 > size ? 0 : le ? d[ o ] | d[ o + 1 ] << 8 : d[ o ] << 8 | d[ o + 1 ]; };
+	auto u32 = [ & ]( size_t o ) -> uint32_t { return o + 4 > size ? 0 : le ? d[ o ] | d[ o + 1 ] << 8 | d[ o + 2 ] << 16 | (uint32_t)d[ o + 3 ] << 24 : (uint32_t)d[ o ] << 24 | d[ o + 1 ] << 16 | d[ o + 2 ] << 8 | d[ o + 3 ]; };
+	if( u16( 2 ) != 42 ) return false;
+	const size_t ifd = u32( 4 );
+	const uint32_t n = u16( ifd );
+	uint32_t W = 0, H = 0, comp = 1, photo = 2, spp = 1, bps = 8, rps = 0xFFFFFFFF, planar = 1, pred = 1;
+	std::vector< uint32_t > offs, cnts;
+	auto values = [ & ]( size_t e, std::vector< uint32_t >& out ) {
+		const uint32_t type = u16( e + 2 ), cnt = u32( e + 4 );
+		const uint32_t sz   = type == 3 ? 2 : 4;
+		const size_t at     = (size_t)cnt * sz <= 4 ? e + 8 : u32( e + 8 );
+		out.clear();
+		for( uint32_t k = 0; k < cnt && k < 1u << 20; ++k ) out.push_back( sz == 2 ? u16( at + k * 2 ) : u32( at + k * 4 ) );
+	};
+	for( uint32_t i = 0; i < n; ++i )
+	{
+		const size_t e      = ifd + 2 + i * 12;
+		const uint32_t tag  = u16( e ), type = u16( e + 2 );
+		const uint32_t v    = type == 3 ? u16( e + 8 ) : u32( e + 8 );
+		std::vector< uint32_t > tmp;
+		switch( tag )
+		{
+		case 256: W = v; break;
+		case 257: H = v; break;
+		case 258: values( e, tmp ); bps = tmp.empty() ? 8 : tmp[ 0 ]; break;
+		case 259: comp = v; break;
+		case 262: photo = v; break;
+		case 273: values( e, offs ); break;
+		case 277: spp = v; break;
+		case 278: rps = v; break;
+		case 279: values( e, cnts ); break;
+		case 284: planar = v; break;
+		case 317: pred = v; break;
+		}
+	}
+	if( !W || !H || (uint64_t)W * H >= ( 1ull << 28 ) || bps != 8 || planar != 1 || spp < 1 || spp > 4 || ( photo != 1 && photo != 2 ) || offs.empty() || offs.size() != cnts.size() ) return false;
+	if( comp != 1 && comp != 5 && comp != 32773 ) return false;
+	const size_t row = (size_t)W * spp;
+	std::vector< uint8_t > raw;
+	raw.reserve( row * H );
+	for( size_t si = 0; si < offs.size(); ++si )
+	{
+		if( (size_t)offs[ si ] + cnts[ si ] > size ) return false;
+		const uint8_t* p = d + offs[ si ];
+		const size_t m   = cnts[ si ];
+		const size_t want = row * std::min< uint32_t >( rps, H - std::min< uint32_t >( H, (uint32_t)( si * (uint64_t)rps ) ) );
+		std::vector< uint8_t > o;
+		if( comp == 1 ) o.assign( p, p + m );
+		else if( comp == 32773 )
+		{
+			for( size_t k = 0; k < m && o.size() < want; )
+			{
+				const int c = (int8_t)p[ k++ ];
+				if( c >= 0 ) { for( int j = 0; j <= c && k < m; ++j ) o.push_back( p[ k++ ] ); }
+				else if( c != -128 && k < m ) { o.insert( o.end(), (size_t)( 1 - c ), p[ k ] ); ++k; }
+			}
+		}
+		else
+		{
+			//LZW, MSB first, codes 9..12 bit, 256 = clear, 257 = end
+			std::vector< std::vector< uint8_t > > tab;
+			auto reset = [ & ] { tab.assign( 258, {} ); for( int c = 0; c < 256; ++c ) tab[ c ] = { (uint8_t)c }; };
+			reset();
+			size_t bit = 0;
+			int width  = 9, prev = -1;
+			while( o.size() < want )
+			{
+				if( ( bit + width ) > m * 8 ) break;
+				int code = 0;
+				for( int b = 0; b < width; ++b, ++bit ) code = code << 1 | ( ( p[ bit >> 3 ] >> ( 7 - ( bit & 7 ) ) ) & 1 );
+				if( code == 257 ) break;
+				if( code == 256 ) { reset(); width = 9; prev = -1; continue; }
+				std::vector< uint8_t > entry;
+				if( code < (int)tab.size() ) entry = tab[ code ];
+				else if( prev >= 0 ) { entry = tab[ prev ]; entry.push_back( tab[ prev ][ 0 ] ); }
+				else return false;
+				o.insert( o.end(), entry.begin(), entry.end() );
+				if( prev >= 0 && tab.size() < 4096 )
+				{
+					std::vector< uint8_t > ne = tab[ prev ];
+					ne.push_back( entry[ 0 ] );
+					tab.push_back( ne );
+				}
+				prev = code;
+				if( tab.size() + 1 >= ( 1u << width ) && width < 12 ) ++width;
+			}
+		}
+		o.resize( want );
+		if( pred == 2 )
+			for( size_t y = 0; y + row <= o.size(); y += row )
+				for( size_t x = spp; x < row; ++x ) o[ y + x ] = (uint8_t)( o[ y + x ] + o[ y + x - spp ] );
+		raw.insert( raw.end(), o.begin(), o.end() );
+	}
+	if( raw.size() < row * H ) return false;
+	rgba.resize( (size_t)W * H * 4 );
+	for( size_t i = 0; i < (size_t)W * H; ++i )
+	{
+		const uint8_t* s = &raw[ i * spp ];
+		uint8_t* q       = &rgba[ i * 4 ];
+		if( spp >= 3 ) { q[ 0 ] = s[ 0 ]; q[ 1 ] = s[ 1 ]; q[ 2 ] = s[ 2 ]; q[ 3 ] = spp == 4 ? s[ 3 ] : 255; }
+		else { q[ 0 ] = q[ 1 ] = q[ 2 ] = s[ 0 ]; q[ 3 ] = spp == 2 ? s[ 1 ] : 255; }
+	}
+	w = (int)W;
+	h = (int)H;
+	return true;
+}
+#endif
 
 bool DecodeImage( const uint8_t* data, size_t size, MeshImage& out )
 {
@@ -156,6 +275,11 @@ static MeshImage MergeOpacity( const MeshImage* col, const MeshImage& op )
 }
 
 namespace fs = std::filesystem;
+#ifdef _WIN32
+static fs::path U8( const std::string& s ) { return fs::u8path( s ); }
+#else
+static fs::path U8( const std::string& s ) { return fs::u8path( LsPath( s.c_str() ) ); }//the paths here use '\\'
+#endif
 static bool ReadPath( const fs::path& p, std::vector< uint8_t >& out )
 {
 	std::error_code ec;
@@ -171,7 +295,7 @@ bool FindTextureFile( const std::string& modelDir, const std::string& ref, std::
 		return true;
 	};
 	std::error_code ec;
-	const fs::path dir = fs::u8path( modelDir.empty() ? std::string( "." ) : modelDir );
+	const fs::path dir = U8( modelDir.empty() ? std::string( "." ) : modelDir );
 	//1. as written (absolute or relative to the model)
 	std::string clean = ref;
 	for( const char* pre : { "asset:///", "asset://", "file:///", "file://" } )
@@ -180,9 +304,9 @@ bool FindTextureFile( const std::string& modelDir, const std::string& ref, std::
 		if( c == '/' ) c = '\\';
 	if( clean.find( ':' ) != std::string::npos || ( clean.size() > 1 && clean[ 0 ] == '\\' ) )
 	{
-		if( done( fs::u8path( clean ) ) ) return true;
+		if( done( U8( clean ) ) ) return true;
 	}
-	else if( done( dir / fs::u8path( clean ) ) )
+	else if( done( dir / U8( clean ) ) )
 		return true;
 	//2. by file name next to the model and in the usual texture folders; also without a trailing '~' (Cinema 4D asset names)
 	std::vector< std::string > names = { FileName( clean ) };
@@ -193,7 +317,7 @@ bool FindTextureFile( const std::string& modelDir, const std::string& ref, std::
 	static const char* subs[] = { "", "tex", "textures", "Textures", "texture", "maps", "Maps", "images", "materials", "..\\textures", "..\\tex" };
 	for( auto& n : names )
 		for( const char* sd : subs )
-			if( done( dir / fs::u8path( sd ) / fs::u8path( n ) ) ) return true;
+			if( done( dir / U8( sd ) / U8( n ) ) ) return true;
 	//3. search the model folder (2 levels): same name (any case), or same stem with another image extension
 	std::vector< std::string > lnames, lstems;
 	for( auto& n : names )

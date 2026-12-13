@@ -10,8 +10,13 @@
 #include <map>
 #include <random>
 #include <unordered_map>
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include "platform/win32_compat.h"
+#include <filesystem>
+#endif
 
 namespace ls
 {
@@ -751,15 +756,23 @@ std::string ResolumePresetXml( const std::vector< ResolumeScreen >& screens, con
 
 std::string ResolumePresetDir()
 {
+#ifdef _WIN32
 	wchar_t p[ MAX_PATH ] = {};
 	if( FAILED( SHGetFolderPathW( nullptr, CSIDL_PERSONAL, nullptr, 0, p ) ) ) return "";
 	return Narrow( p ) + "\\Resolume Arena\\Presets\\Advanced Output";
+#else
+	return LsDocumentsDir() + "/Resolume Arena/Presets/Advanced Output";//no Resolume on Linux: written for copying over
+#endif
 }
 
 bool WriteResolumePreset( const std::string& path, const std::string& xml, std::string& err )
 {
 	const size_t sl = path.find_last_of( "\\/" );
+#ifdef _WIN32
 	if( sl != std::string::npos ) SHCreateDirectoryExW( nullptr, Widen( path.substr( 0, sl ) ).c_str(), nullptr );
+#else
+	if( sl != std::string::npos ) { std::error_code ec; std::filesystem::create_directories( LsPath( path.substr( 0, sl ).c_str() ), ec ); }
+#endif
 	FILE* f = _wfopen( Widen( path ).c_str(), L"wb" );
 	if( !f )
 	{

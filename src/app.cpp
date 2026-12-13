@@ -1,16 +1,22 @@
 #include "app.h"
+#include "api.h"
 #include "../third_party/stb_image_write.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "json.h"
 #include <algorithm>
+#include <ctime>
+#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
-#include <map>
 #include <mmsystem.h>
 #include <avrt.h>
 #include <powrprof.h>
+#else
+#include "platform/win32_compat.h"
+#endif
+#include <map>
 
 namespace ls
 {
@@ -64,6 +70,7 @@ void App::Shutdown()
 {
 	tlAudio_.Stop();
 	ltcIn_.Stop();
+	if( scan_.worker.joinable() ) scan_.worker.join();//patch plan recognition still running
 	AutosaveClear();//ended normally (unsaved changes were declined in ConfirmClose)
 	double t = Now();
 	auto lap = [ & ]( const char* what ) {
@@ -75,6 +82,8 @@ void App::Shutdown()
 	lap( "engine" );
 	bridge.Stop();
 	lap( "bridge" );
+	web.Stop();
+	lap( "api" );
 	link.reset();
 	lap( "link" );
 	video.Clear();
@@ -165,6 +174,13 @@ bool App::OpenShow( const std::string& path )
 		return false;
 	}
 	for( auto& m : show.models ) ren.EnsureModel( m, nullptr );
+	if( show.hasView )//start view of the show (example shows)
+	{
+		cam.target = show.viewTarget;
+		cam.yaw    = show.viewYaw;
+		cam.pitch  = show.viewPitch;
+		cam.dist   = show.viewDist;
+	}
 	sel.clear();
 	io.Apply();
 	UndoReset();
@@ -185,6 +201,10 @@ bool App::SaveShow( const std::string& path )
 	AutosaveClear();
 	return true;
 }
+std::string App::PatchFileDialog()
+{
+	return FileDialog( hwnd, false, LW( L"Patchliste (*.mvr;*.csv;*.txt;*.tsv)\0*.mvr;*.csv;*.txt;*.tsv\0MVR - My Virtual Rig (*.mvr)\0*.mvr\0Tabelle (*.csv;*.txt;*.tsv)\0*.csv;*.txt;*.tsv\0Alle Dateien\0*.*\0" ), L"mvr" );
+}
 void App::DropFile( const std::string& path )
 {
 	std::lock_guard< std::recursive_mutex > engineGuard( engineLock_ );//called from the window procedure too
@@ -197,6 +217,13 @@ void App::DropFile( const std::string& path )
 	}
 	else if( ends( ".lightshow" ) )
 		LbiOpen( path );
+	else if( ends( ".png" ) || ends( ".jpg" ) || ends( ".jpeg" ) || ends( ".bmp" ) )
+	{
+		//image: a page of a patch plan (patch plan import)
+		if( ScanAddImage( path ) ) SetStatus( L( "Bild für den Patchplan-Import: " ) + FileName( path ) );
+	}
+	else if( ends( ".mvr" ) || ends( ".csv" ) || ends( ".tsv" ) )
+		ScanOpenFile( path );//patch list of a console: MVR or a table
 	else if( ends( ".gdtf" ) )
 	{
 		const FixtureDef* d = lib.LoadGdtf( path );
@@ -448,6 +475,8 @@ void App::Frame( float dt )
 	frameLock_ = &frameLk;
 	OscListenerUpdate();
 	BridgeListenerUpdate();
+	ApiListenerUpdate();
+	ApiPump();
 	if( exp_.active )
 	{
 		//video export: the show runs in export time, not in real time
@@ -523,6 +552,7 @@ void App::Frame( float dt )
 			for( auto& f : show.fixtures ) sel.push_back( f.id );
 		}
 		if( ImGui::IsKeyPressed( ImGuiKey_F12 ) ) SetPerfMode( !perfMode_ );
+		if( ImGui::IsKeyPressed( ImGuiKey_F11, false ) ) SetVisFloat( !visFloat_ );
 		if( ImGui::IsKeyPressed( ImGuiKey_Space, false ) && !gio.KeyCtrl && !ImGui::IsAnyItemActive() )
 		{
 			if( tlHovered_ ) TimelineToggle();
@@ -571,23 +601,38 @@ void App::Frame( float dt )
 	ImGui::PopStyleVar( 1 );
 	ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0, 0 ) );
 	ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 10 * ui, 8 * ui ) );
-	ImGui::BeginChild( "left", ImVec2( leftW_, topH ), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding );
+	//visualizer in its own window: no middle column, Patch and Inspector share the width (own splitter value)
+	if( visFloat_ && leftWF_ < 0 ) leftWF_ = floorf( ( W - sp ) * 0.45f );
+	if( visFloat_ ) leftWF_ = Clamp( leftWF_, 200.0f * ui, std::max( 200.0f * ui, W - sp - 260.0f * ui ) );
+	const float lw = visFloat_ ? floorf( leftWF_ ) : leftW_;
+	ImGui::BeginChild( "left", ImVec2( lw, topH ), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding );
 	ImGui::PopStyleVar( 2 );
 	PanelPatch();
 	ImGui::EndChild();
 	ImGui::SameLine( 0, 0 );//explicit: the global item spacing is active again here
-	Splitter( true, &leftW_, 200 * ui, W * 0.4f, 1, topH );
-	ImGui::SameLine( 0, 0 );//explicit: the global item spacing is active again here
-	float vw = floorf( W - leftW_ - rightW_ - 2 * sp );
-	ImGui::BeginChild( "viewport", ImVec2( vw, topH ), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse );
-	PanelViewport();
-	ImGui::EndChild();
-	ImGui::SameLine( 0, 0 );//explicit: the global item spacing is active again here
-	Splitter( true, &rightW_, 260 * ui, W * 0.45f, -1, topH );
+	float rw = rightW_;
+	if( visFloat_ )
+	{
+		Splitter( true, &leftWF_, 200 * ui, std::max( 200.0f * ui, W - sp - 260.0f * ui ), 1, topH );
+		rw = floorf( W - lw - sp );
+	}
+	else
+	{
+		Splitter( true, &leftW_, 200 * ui, W * 0.4f, 1, topH );
+		ImGui::SameLine( 0, 0 );//explicit: the global item spacing is active again here
+		float vw = floorf( W - leftW_ - rightW_ - 2 * sp );
+		ImGui::BeginChild( "viewport", ImVec2( vw, topH ), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse );
+		vpDockPos_  = ImGui::GetCursorScreenPos();
+		vpDockSize_ = ImVec2( vw, topH );
+		PanelViewport();
+		ImGui::EndChild();
+		ImGui::SameLine( 0, 0 );//explicit: the global item spacing is active again here
+		Splitter( true, &rightW_, 260 * ui, W * 0.45f, -1, topH );
+	}
 	ImGui::SameLine( 0, 0 );//explicit: the global item spacing is active again here
 	ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0, 0 ) );
 	ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 10 * ui, 8 * ui ) );
-	ImGui::BeginChild( "right", ImVec2( rightW_, topH ), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding );
+	ImGui::BeginChild( "right", ImVec2( rw, topH ), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding );
 	ImGui::PopStyleVar( 2 );
 	PanelInspector();
 	ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0, 0 ) );//row advance of the top row / splitter / bottom: no gaps
@@ -606,17 +651,21 @@ void App::Frame( float dt )
 	ImGui::PopStyleVar();
 	ImGui::End();
 	ImGui::PopStyleVar( 3 );
+	VisualizerWindow();
 	LibraryPopup();
 	PerfWindow();
 	FixtureEditor();
 	OscWindow();
+	AiWindow();
 	TargetsWindow();
 	AbletonWindow();
 	ExportWindow();
 	LbxWindow();
 	LbiWindow();
+	ScanWindow();
 	ResolumeWindow();
 	TimelineWindow();
+	AudioAnalyzeWindow();
 	if( delKey_ ) { delKey_ = false; DeleteByContext(); }
 	AutosaveTick();
 	UndoTick( false );
@@ -771,7 +820,8 @@ void App::UndoTick( bool force )
 		}
 		if( now - undoChgT_ < 0.4 && now - undoPendT_ < 1.5 ) return;
 	}
-	undo_.push_back( { std::move( undoCur_ ), undoSeq_ } );
+	undo_.push_back( { std::move( undoCur_ ), undoSeq_, std::move( undoLabel_ ) } );
+	undoLabel_.clear();
 	undoCur_ = std::move( s );
 	undoSeen_.clear();
 	redo_.clear();
@@ -794,15 +844,15 @@ void App::Undo()
 		SetStatus( L( "Nichts rückgängig zu machen" ) );
 		return;
 	}
-	redo_.push_back( { std::move( undoCur_ ), undoSeq_ } );
 	const UndoEntry e = std::move( undo_.back() );
 	undo_.pop_back();
+	redo_.push_back( { std::move( undoCur_ ), undoSeq_, e.label } );
 	RestoreState( e );
 	ls::rs::ResetOriginals();
 	undoCur_ = UndoState();
 	undoSeen_.clear();
 	undoTouched_ = false;
-	SetStatus( L( "Rückgängig gemacht" ) );
+	SetStatus( e.label.empty() ? std::string( L( "Rückgängig gemacht" ) ) : L( "Rückgängig: " ) + e.label );
 }
 
 void App::Redo()
@@ -813,15 +863,15 @@ void App::Redo()
 		SetStatus( L( "Nichts wiederherzustellen" ) );
 		return;
 	}
-	undo_.push_back( { std::move( undoCur_ ), undoSeq_ } );
 	const UndoEntry e = std::move( redo_.back() );
 	redo_.pop_back();
+	undo_.push_back( { std::move( undoCur_ ), undoSeq_, e.label } );
 	RestoreState( e );
 	ls::rs::ResetOriginals();
 	undoCur_ = UndoState();
 	undoSeen_.clear();
 	undoTouched_ = false;
-	SetStatus( L( "Wiederhergestellt" ) );
+	SetStatus( e.label.empty() ? std::string( L( "Wiederhergestellt" ) ) : L( "Wiederhergestellt: " ) + e.label );
 }
 
 //loads a stored set-up state; everything live keeps running unchanged
@@ -1043,6 +1093,14 @@ void App::Menu()
 		if( ImGui::MenuItem( L( "Ableton-Manifest exportieren..." ) ) ) ExportManifest();
 		if( ImGui::MenuItem( L( "Video exportieren..." ) ) ) expWin_ = true;
 		if( ImGui::MenuItem( L( "Lightshow exportieren..." ) ) ) lbxWin_ = true;
+		if( ImGui::MenuItem( L( "Patchliste importieren (MVR, CSV)..." ) ) )
+		{
+			std::string p = PatchFileDialog();
+			if( !p.empty() ) ScanOpenFile( p );
+		}
+		if( ImGui::IsItemHovered() ) ImGui::SetTooltip( "%s", L( "Patch aus dem Lichtpult übernehmen:\nMVR (grandMA3, Vectorworks, Capture, Depence ...) mit Adressen, Positionen und GDTF-Lampentypen,\noder eine CSV- / Texttabelle (ETC Eos, ChamSys MagicQ, Onyx, Avolites, Excel) - die Spalten ordnest du selbst zu.\nDateien auch einfach ins Fenster ziehen." ) );
+		if( ImGui::MenuItem( L( "Patchplan aus Fotos importieren..." ) ) ) ScanOpen();
+		if( ImGui::IsItemHovered() ) ImGui::SetTooltip( "%s", L( "Screenshots oder Fotos einer Patchliste: Lampen, Modi und Adressen werden erkannt\nund nach deiner Prüfung als Patch angelegt. Bilder auch einfach ins Fenster ziehen." ) );
 		if( ImGui::MenuItem( L( "Lightshow importieren..." ) ) )
 		{
 			std::string p = FileDialog( hwnd, false, L"Lightshow (*.lightshow)\0*.lightshow\0", L"lightshow" );
@@ -1079,8 +1137,14 @@ void App::Menu()
 	}
 	if( ImGui::BeginMenu( L( "Bearbeiten" ) ) )
 	{
-		if( ImGui::MenuItem( L( "Rückgängig" ), "Ctrl+Z", false, CanUndo() || undoTouched_ ) ) Undo();
-		if( ImGui::MenuItem( L( "Wiederherstellen" ), "Ctrl+Y", false, CanRedo() ) ) Redo();
+		{
+			//2.3: steps with a name (AI commands) show it: "Rückgängig: KI: 8 Lampen hinzugefügt"
+			const std::string ul = undoTouched_ ? std::string() : UndoLabel(), rl = RedoLabel();
+			const std::string um = ul.empty() ? std::string( L( "Rückgängig" ) ) : L( "Rückgängig: " ) + ul;
+			const std::string rm = rl.empty() ? std::string( L( "Wiederherstellen" ) ) : L( "Wiederherstellen: " ) + rl;
+			if( ImGui::MenuItem( ( um + "###undo" ).c_str(), "Ctrl+Z", false, CanUndo() || undoTouched_ ) ) Undo();
+			if( ImGui::MenuItem( ( rm + "###redo" ).c_str(), "Ctrl+Y", false, CanRedo() ) ) Redo();
+		}
 		ImGui::EndMenu();
 	}
 	if( ImGui::BeginMenu( L( "Ansicht" ) ) )
@@ -1092,6 +1156,8 @@ void App::Menu()
 		if( ImGui::MenuItem( L( "Projektor-Linien" ), nullptr, &ren.projLines ) ) SaveSettings();
 		ImGui::MenuItem( L( "Statistik" ), nullptr, &showStats_ );
 		ImGui::MenuItem( L( "Arbeitslicht" ), "L", &show.workLight );
+		ImGui::Separator();
+		if( ImGui::MenuItem( L( "Visualizer als eigenes Fenster" ), "F11", visFloat_ ) ) SetVisFloat( !visFloat_ );
 		ImGui::Separator();
 		ImGui::MenuItem( L( "OSC-Adressen..." ), nullptr, &oscWin_ );
 		ImGui::Separator();
@@ -1116,13 +1182,15 @@ void App::Menu()
 	}
 	if( ImGui::BeginMenu( L( "Hilfe" ) ) )
 	{
-		ImGui::TextDisabled( "Grosserd LightStage 2.1 - DMX 3D Visualizer" );
+		ImGui::TextDisabled( "Grosserd LightStage 2.3 - DMX 3D Visualizer" );
 		ImGui::Separator();
 		ImGui::TextUnformatted( L( "Viewport: Linke Maus ziehen = drehen, Shift/Mitte = verschieben, Rad = Zoom" ) );
 		ImGui::TextUnformatted( L( "Klick = Lampe wählen, Ctrl = mehrere, Doppelklick = zentrieren" ) );
 		ImGui::TextUnformatted( L( "Entf = Auswahl löschen, Ctrl+A = alle, Esc = Auswahl aufheben" ) );
 		ImGui::TextUnformatted( L( "MIDI Learn: Learn einschalten, Regler anklicken, MIDI-Regler bewegen" ) );
 		ImGui::TextUnformatted( L( "Dateien (Show, GDTF, Modelle) per Drag&Drop ins Fenster ziehen" ) );
+		ImGui::Separator();
+		if( ImGui::MenuItem( L( "KI verbinden (Claude, MCP)..." ) ) ) aiWin_ = true;
 		ImGui::EndMenu();
 	}
 	ImGui::EndMainMenuBar();
@@ -2207,6 +2275,14 @@ void App::PanelViewport()
 	ImGui::PopStyleColor();
 	ImGui::SetItemTooltip( L( "Performance-Modus (F12): Eingaben sofort zu DMX, Anzeige gedrosselt. Rechtsklick: Einstellungen" ) );
 	if( ImGui::IsItemClicked( ImGuiMouseButton_Right ) ) perfWin_ = true;
+	{
+		//detach / dock the visualizer (own window, e.g. on a second monitor)
+		const char* lbl = visFloat_ ? L( "Andocken" ) : L( "Abkoppeln" );
+		Flow( ImGui::CalcTextSize( lbl ).x + ImGui::GetStyle().FramePadding.x * 2 );
+		if( ImGui::Button( lbl ) ) SetVisFloat( !visFloat_ );
+		UiMark( "vp.float", ImGui::GetItemRectMin(), ImGui::GetItemRectMax() );
+		ImGui::SetItemTooltip( "%s", visFloat_ ? L( "Visualizer zurück ins Hauptfenster (F11)" ) : L( "Visualizer als eigenes Fenster, z. B. auf einem zweiten Monitor (F11).\nPatch und Inspector bekommen die freie Mitte." ) );
+	}
 	tbTrack();
 	ImGui::PopStyleColor( 5 );
 	ImGui::PopStyleVar( 2 );
@@ -2314,6 +2390,61 @@ void App::BridgeListenerUpdate()
 			SetStatus( L( "Bridge: " ) + err );
 		}
 	}
+}
+//2.3 AI / remote control API: (re)start with the setting / port; busy port retried every few seconds
+void App::ApiListenerUpdate()
+{
+	static double retryAt = 0;
+	if( !apiOn )
+	{
+		if( web.Running() ) web.Stop();
+		return;
+	}
+	if( apiToken.empty() )
+	{
+		apiToken = ApiNewToken();
+		SaveSettings();
+	}
+	if( web.Failed() )
+	{
+		SetStatus( L( "KI-API: " ) + web.error );
+		web.Stop();
+		retryAt = Now() + 3.0;
+	}
+	if( ( !web.Running() || web.Port() != apiPort ) && Now() >= retryAt )
+	{
+		std::string err;
+		if( !web.Start( apiPort, apiToken, WriteJson( ApiCommandList(), false ), &err ) )
+		{
+			retryAt = Now() + 3.0;
+			SetStatus( L( "KI-API: " ) + err );
+		}
+	}
+}
+void App::SetBlackout( bool on )
+{
+	const bool black = show.master <= 0.0001f;
+	if( on == black ) return;
+	if( !on ) show.master = blackoutPrev_ > 0 ? blackoutPrev_ : 1.0f;
+	else
+	{
+		blackoutPrev_ = show.master;
+		show.master   = 0;
+	}
+}
+void App::ApiPump()
+{
+	if( !web.Running() || !web.Pending() ) return;
+	std::lock_guard< std::recursive_mutex > g( engineLock_ );
+	web.Pump( [ this ]( const std::string& path, const Json& body, const std::string& client ) { return ApiHandle( *this, path, body, client ); } );
+}
+void App::ApiLog( const std::string& client, const std::string& cmd, const std::string& result )
+{
+	char t[ 16 ];
+	const time_t now = time( nullptr );
+	strftime( t, sizeof( t ), "%H:%M:%S", localtime( &now ) );
+	apiLog.push_back( std::string( t ) + "  " + client + "  " + cmd + "  " + result );
+	while( apiLog.size() > 200 ) apiLog.pop_front();
 }
 void App::ExportManifest()
 {
@@ -2575,6 +2706,7 @@ void App::StatusBar()
 		lamp( "##artin", "Art-Net In", recvRate_ > 0.5f, show.output.artnetInput, L( "Art-Net-Eingang (leuchtet bei Empfang)" ) );
 	}
 	//quality
+	float fieldsEnd = 0;//right edge of the last field: the message must not run over it
 	{
 		const int lv = qualityAuto_ ? qualityEff_ : quality_;
 		std::string t = std::string( L( "Qualität " ) ) + QualityName( lv );
@@ -2587,6 +2719,7 @@ void App::StatusBar()
 			qualityEff_ = quality_;
 			SaveSettings();
 		}
+		fieldsEnd = ImGui::GetItemRectMax().x;
 	}
 	//right: message + show
 	{
@@ -2599,8 +2732,14 @@ void App::StatusBar()
 		if( !status.empty() && Now() - statusTime < 6.0 )
 		{
 			const float sw = ImGui::CalcTextSize( status.c_str() ).x;
-			x -= sw + 24 * ui;
-			if( x > p.x + 20 * ui ) dl->AddText( ImVec2( x, p.y + ( h - ImGui::GetTextLineHeight() ) * 0.5f ), IM_COL32( 255, 204, 90, 255 ), status.c_str() );
+			const float xr = x - 24 * ui, xl = std::max( p.x + 20 * ui, fieldsEnd + 16 * ui );
+			x              = std::max( xl, xr - sw );//too long: starts after the fields and is cut off before the show name
+			if( xr - xl > 40 * ui )
+			{
+				dl->PushClipRect( ImVec2( xl, p.y ), ImVec2( xr, p.y + h ), true );
+				dl->AddText( ImVec2( x, p.y + ( h - ImGui::GetTextLineHeight() ) * 0.5f ), IM_COL32( 255, 204, 90, 255 ), status.c_str() );
+				dl->PopClipRect();
+			}
 		}
 	}
 }
@@ -2653,6 +2792,17 @@ void App::LoadSettings()
 	qualityEff_    = quality_;
 	languageSaved_ = j[ "language" ].Str( "" );
 	autosaveMin    = Clamp( j[ "autosaveMinutes" ].I( 2 ), 0, 60 );
+	visPos_        = ImVec2( j[ "visX" ].F( 0 ), j[ "visY" ].F( 0 ) );
+	visSize_       = ImVec2( j[ "visW" ].F( 0 ), j[ "visH" ].F( 0 ) );
+	if( j[ "visFloat" ].B( false ) ) { visFloat_ = true; visPlace_ = true; }
+	scanKey_       = ScanUnprotectKey( j[ "anthropicKey" ].Str( "" ) );
+	scanModel_     = j[ "anthropicModel" ].Str( "claude-sonnet-5-5" );
+	scanEngine_    = Clamp( j[ "patchScanEngine" ].I( -1 ), -1, 1 );
+	apiOn          = j[ "apiOn" ].B( false );
+	apiPort        = Clamp( j[ "apiPort" ].I( 8080 ), 1024, 65535 );
+	apiLive        = j[ "apiLive" ].B( false );
+	apiSave        = j[ "apiSave" ].B( true );
+	apiToken       = ScanUnprotectKey( j[ "apiToken" ].Str( "" ) );
 }
 void App::SaveSettings()
 {
@@ -2670,7 +2820,100 @@ void App::SaveSettings()
 	j.Set( "qualityAuto", qualityAuto_ );
 	if( !languageSaved_.empty() ) j.Set( "language", languageSaved_ );
 	j.Set( "autosaveMinutes", autosaveMin );//only what the user chose (View > Language)
+	if( !scanKey_.empty() ) j.Set( "anthropicKey", ScanProtectKey( scanKey_ ) );
+	if( scanModel_ != "claude-sonnet-5-5" ) j.Set( "anthropicModel", scanModel_ );
+	if( scanEngine_ >= 0 ) j.Set( "patchScanEngine", scanEngine_ );
+	j.Set( "apiOn", apiOn );
+	j.Set( "apiPort", apiPort );
+	j.Set( "apiLive", apiLive );
+	j.Set( "apiSave", apiSave );
+	if( !apiToken.empty() ) j.Set( "apiToken", ScanProtectKey( apiToken ) );
+	j.Set( "visFloat", visFloat_ );
+	if( visSize_.x > 0 && visSize_.y > 0 )
+	{
+		j.Set( "visX", visPos_.x );
+		j.Set( "visY", visPos_.y );
+		j.Set( "visW", visSize_.x );
+		j.Set( "visH", visSize_.y );
+	}
 	WriteText( exeDir + "\\settings.json", WriteJson( j, true ) );
+}
+
+void App::SetVisFloat( bool on )
+{
+	if( on == visFloat_ ) return;
+	visFloat_ = on;
+	visPlace_ = on;
+	SaveSettings();
+	SetStatus( on ? L( "Visualizer im eigenen Fenster (F11 dockt wieder an)" ) : L( "Visualizer wieder im Hauptfenster" ) );
+}
+
+void App::VisualizerWindow()
+{
+	if( !visFloat_ ) return;
+	const ImGuiViewport* mv = ImGui::GetMainViewport();
+	if( visPlace_ )
+	{
+		visPlace_ = false;
+		ImVec2 pos = visPos_, size = visSize_;
+		if( size.x < 160 || size.y < 120 )
+		{
+			//first detach: the window starts exactly where the docked view was
+			pos  = vpDockPos_;
+			size = vpDockSize_;
+			if( size.x < 160 || size.y < 120 ) { size = ImVec2( mv->Size.x * 0.6f, mv->Size.y * 0.6f ); pos = ImVec2( mv->Pos.x + mv->Size.x * 0.2f, mv->Pos.y + mv->Size.y * 0.2f ); }
+		}
+		//saved place no longer on a monitor (monitor unplugged): centre it on the main window
+		bool onScreen = !viewports;
+		for( const ImGuiPlatformMonitor& m : ImGui::GetPlatformIO().Monitors )
+		{
+			const ImVec2 a = m.WorkPos, b = ImVec2( m.WorkPos.x + m.WorkSize.x, m.WorkPos.y + m.WorkSize.y );
+			if( pos.x + 80 > a.x && pos.x + 80 < b.x && pos.y + 20 > a.y && pos.y + 20 < b.y ) onScreen = true;
+		}
+		if( !viewports )
+		{
+			//one OS window only (tests): stay inside the main window
+			size = ImVec2( std::min( size.x, mv->Size.x * 0.8f ), std::min( size.y, mv->Size.y * 0.8f ) );
+			if( pos.x < mv->Pos.x || pos.y < mv->Pos.y || pos.x + size.x > mv->Pos.x + mv->Size.x || pos.y + size.y > mv->Pos.y + mv->Size.y ) onScreen = false;
+		}
+		if( !onScreen ) pos = ImVec2( mv->Pos.x + ( mv->Size.x - size.x ) * 0.5f, mv->Pos.y + ( mv->Size.y - size.y ) * 0.5f );
+		ImGui::SetNextWindowPos( pos, ImGuiCond_Always );
+		ImGui::SetNextWindowSize( size, ImGuiCond_Always );
+	}
+	ImGuiWindowFlags fl = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking;
+	if( viewports )
+	{
+		//always its own OS window with the normal title bar (move, maximize, second monitor); never merged back into the main window
+		ImGuiWindowClass wc;
+		wc.ViewportFlagsOverrideSet   = ImGuiViewportFlags_NoAutoMerge;
+		wc.ViewportFlagsOverrideClear = ImGuiViewportFlags_NoDecoration | ImGuiViewportFlags_NoTaskBarIcon;
+		ImGui::SetNextWindowClass( &wc );
+		fl |= ImGuiWindowFlags_NoTitleBar;
+	}
+	ImGui::SetNextWindowSizeConstraints( ImVec2( 320, 200 ), ImVec2( FLT_MAX, FLT_MAX ) );
+	ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 0, 0 ) );
+	ImGui::PushStyleVar( ImGuiStyleVar_WindowRounding, 0 );
+	ImGui::PushStyleVar( ImGuiStyleVar_WindowBorderSize, 0 );
+	bool open = true;
+	const bool vis = ImGui::Begin( L( "LightStage - Visualizer###lsvis" ), &open, fl );
+	ImGui::PopStyleVar( 3 );
+	if( vis )
+	{
+		const ImVec2 p = ImGui::GetWindowPos(), s = ImGui::GetWindowSize();
+		if( p.x != visPos_.x || p.y != visPos_.y || s.x != visSize_.x || s.y != visSize_.y )
+		{
+			visPos_  = p;
+			visSize_ = s;
+			visMoved_ = true;
+		}
+		//saved once the user lets go (not every frame of a drag)
+		if( visMoved_ && !ImGui::IsMouseDown( ImGuiMouseButton_Left ) ) { visMoved_ = false; SaveSettings(); }
+		ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0, 0 ) );
+		PanelViewport();
+		ImGui::PopStyleVar();
+	}
+	ImGui::End();
+	if( !open ) SetVisFloat( false );//closed with the X of its title bar: back into the main window
 }
 
 void App::PerfWindow()
@@ -2745,15 +2988,7 @@ void App::PanelLive( float w, float h )
 		LearnHook( [ & ] { MidiMap m; m.target = MidiTarget::Master; return m; }() );
 		const bool black = show.master <= 0.0001f;
 		ImGui::PushStyleColor( ImGuiCol_Button, black ? ImVec4( 0.75f, 0.12f, 0.1f, 1 ) : ImVec4( 0.18f, 0.2f, 0.25f, 1 ) );
-		if( ImGui::Button( black ? L( "BLACKOUT\n(aufheben)" ) : "BLACKOUT", ImVec2( 180 * ui, 56 * ui ) ) )
-		{
-			if( black ) show.master = blackoutPrev_ > 0 ? blackoutPrev_ : 1.0f;
-			else
-			{
-				blackoutPrev_ = show.master;
-				show.master   = 0;
-			}
-		}
+		if( ImGui::Button( black ? L( "BLACKOUT\n(aufheben)" ) : "BLACKOUT", ImVec2( 180 * ui, 56 * ui ) ) ) SetBlackout( !black );
 		ImGui::PopStyleColor();
 		if( ImGui::Button( "100 %", ImVec2( 88 * ui, 0 ) ) ) show.master = 1.0f;
 		ImGui::SameLine();

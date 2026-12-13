@@ -1,7 +1,11 @@
 // fixture editor window (App methods)
 #include "app.h"
 #include "imgui.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 
 namespace ls
 {
